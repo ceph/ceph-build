@@ -227,12 +227,17 @@ def cancelRunningPrBuilds(String pr_number, String new_sha, String new_checks) {
               "by [${wanted.join(' ')}]")
       continue
     }
+    // Handles an edge case where Jenkins thinks a killed build
+    // is still running. getExecutor() returns nothing so there's
+    // nothing to abort
+    def exec = b.getExecutor()
+    if (exec == null) {
+      println("Skipping ${pipeline_job} build #${b.getNumber()}: " +
+              "marked as building but has no executor")
+      continue
+    }
     println("Aborting superseded ${pipeline_job} build #${b.getNumber()}")
-    // A pipeline build occupies only a flyweight executor while it waits
-    // for agents, and getExecutor() is null then; fall back to the one-off
-    // executor so those builds are aborted too.
-    def exec = b.getExecutor() ?: b.getOneOffExecutor()
-    exec?.interrupt(hudson.model.Result.ABORTED)
+    exec.interrupt(hudson.model.Result.ABORTED)
   }
 }
 
