@@ -96,13 +96,19 @@ images are detached only at job teardown. Compare regressions fail both the GitH
 check **and** the Jenkins build.
 
 An archive is treated as complete (reusable, and accepted after a run) only if
-the **measured** phase produced ``json_output.*`` (``write/``, ``rand/`` or
-``seq/`` — ``prefill/`` alone does not count). This prevents reusing a run that
-was SIGKILLed mid-read, which otherwise makes ``compare.py`` fail with
-``FileNotFoundError`` on a missing ``json_output``.
+``results/cbt_config.yaml`` and **measured**-phase ``json_output.*`` exist under
+``results/*/id-*/`` (``write/``, ``rand/`` or ``seq/`` — ``prefill/`` alone does
+not count). This prevents reusing a run that was SIGKILLed mid-read, which
+otherwise makes ``compare.py`` fail with ``FileNotFoundError`` on a missing
+``json_output``.
 
-``store_tag`` is ``classic`` or ``seastore`` so backends never reuse each
-other’s baselines.
+``store_tag`` is ``classic-<hash>`` or ``seastore-<hash>``, where ``<hash>`` is
+an 8-char SHA-256 digest of the generated ``perf-workloads/*.yaml`` files, the
+normalized ``run-cbt`` wrapper (including ``vstart.sh`` flags and SeaStore
+backend/device sizes), and the ``cbt`` checkout revision. Backends and any
+workload, wrapper, or CBT config change automatically land in a distinct
+baseline directory without manual tag suffixes, preventing stale-baseline
+``id-<sha1>`` mismatches.
 
 Developer guide: reading the results
 ------------------------------------
@@ -201,11 +207,13 @@ Each job:
    ``$WORKSPACE/ceph-pr/{workload}/{store_tag}/<pr-short-sha>/``.
 4. Compares PR archives to main archives.
 
-If a matching **baseline** archive already exists and is **complete** (its
-measured phase has ``json_output.*``) on that node, the main CBT run is
-**reused** (PR-side archives are rebuilt each run because the ``ceph-pr``
-checkout wipes its workspace). When ``main`` moves, or the store backend
-changes (new ``store_tag``), you get a new baseline directory.
+If a matching **baseline** archive already exists and is **complete**
+(``results/cbt_config.yaml`` plus measured-phase ``json_output.*``) on that
+node, the main CBT run is **reused** (PR-side archives are rebuilt each run
+because the ``ceph-pr`` checkout wipes its workspace). When ``main`` moves, or
+any workload YAML, ``run-cbt`` wrapper flag, SeaStore backend/size, or ``cbt``
+revision changes (producing a new ``store_tag``), you get a new baseline
+directory.
 
 Teuthology YAML translation
 ---------------------------
