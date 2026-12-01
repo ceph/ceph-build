@@ -36,12 +36,17 @@ The ``ceph-perf`` project generates two freestyle jobs:
   workload from ``qa/suites/perf-basic/workloads/radosbench_4K_write.yaml``
 - ``ceph-perf-crimson`` — ``crimson-osd`` via ``run-cbt.sh``, workloads from
   ``src/test/crimson/cbt/radosbench_4K_{read,write}.yaml``. **Always SeaStore**
-  (never CyanStore). Prefers the **3 largest** unmounted NVMes when present
-  (pilot node ``o02``, see https://tracker.ceph.com/issues/78071 — so three
-  7.3T drives, never OS ``sda`` / small mounted disks). If fewer than 3 spare
-  NVMes exist, creates three ~32GiB sparse images under
-  ``$WORKSPACE/seastore-imgs/`` and attaches them with ``losetup`` (vstart
-  requires writable **block** devices — plain ``.img`` files are rejected).
+  (never CyanStore), configured as a **multi-shard, 3x-replicated** cluster
+  (3 OSDs × ``--crimson-smp 2`` = 6 Seastar reactors total, ``--memory 8G`` per
+  OSD so each reactor keeps a 4 GiB heap and Crimson's default 2 GiB
+  ``seastore_cachepin_size_pershard``, and explicit CBT pool ``replication: 3``
+  → ``size=3, min_size=2``). Prefers the **3 largest** unmounted NVMes when
+  present (pilot node ``o02``, see https://tracker.ceph.com/issues/78071 — so
+  three 7.3T drives, never OS ``sda`` / small mounted disks). If fewer than 3
+  spare NVMes exist, creates three 64GiB sparse images (~32GiB per reactor
+  shard) under ``$WORKSPACE/seastore-imgs/`` and attaches them with ``losetup``
+  (vstart requires writable **block** devices — plain ``.img`` files are
+  rejected).
 
 Both run on ``performance`` nodes, build ``ceph-main`` and the PR merge ref
 (``WITH_CRIMSON=ON``, ``vstart-base`` + ``crimson-osd``; compiler selection via
@@ -74,14 +79,21 @@ What the job does
 -----------------
 
 1. Prepares flavor-specific workload YAML(s) under ``$WORKSPACE/perf-workloads/``
-   (adds ``acceptable:`` with ~10% near-tolerance for compare.py). It also adds a
-   short-term **warm-up** ``prefill_time`` (>= the measured window, min 30s) so
-   the measurement does not run on a cold cluster: radosbench has no dedicated
-   warm-up phase, and a cold/absent prefill adds variance (and can leave a read
-   phase with no output). This applies to the crimson **read** workload and the
-   classic **perf-basic write** workload (crimson write is left as the checked-in
-   file). The prefill pass lands in ``prefill/`` and is not compared. The durable
-   fix belongs in CBT / the checked-in Ceph CBT YAML.
+   (adds ``acceptable:`` with ~10% near-tolerance for compare.py and replaces
+   monitoring profiles with ``top`` for EL10 compatibility). For crimson, it
+   makes ``cluster.pool_profiles.*.replication: 3`` explicit for CBT's
+   ``mkpool`` (``vstart.sh`` already defaults ``OSD=3`` pools to ``size=3,
+   min_size=2``, whereas CBT ignores string ``'replicated'``) and lengthens
+   ``write_time`` from 3s to 30s so the measured write phase is not a 3-second
+   burst. It also adds a short-term **warm-up** ``prefill_time`` (>= the
+   measured window, min 30s) across classic write, crimson read, and crimson
+   write so the measured phase does not run on a cold/unallocated cluster:
+   radosbench has no dedicated warm-up phase, and a cold/absent prefill adds
+   variance (and can leave a read phase with no output). Note that CBT's
+   ``Benchmark.evaluate()`` still evaluates and gates on the cold ``prefill/``
+   pass alongside the warmed measured phase (``rand/`` or ``write/``) whenever
+   ``prefill_time`` is set; skipping ``prefill/`` evaluation belongs in CBT /
+   the checked-in Ceph CBT YAML.
 2. For each of ``ceph-main`` and the PR merge ref: build once (reuse ``build/``
    for a second workload), run CBT, archive under
    ``{basedir}/{workload}/{store_tag}/<short-sha>/``.
@@ -160,12 +172,17 @@ What each workload runs
 
 **Crimson — 4K random read** (``radosbench_4K_read.yaml``):
 
-- Prefill write (~3s) then random 4K read (~30s), ``concurrent_ops: 16``, 128 PGs.
-- Two concurrent client processes.
+- 3 OSDs × ``--crimson-smp 2`` (``--memory 8G`` per OSD) on SeaStore, explicit
+  replica-3 pool (128 PGs).
+- Warm-up prefill write (30s, widened from upstream 3s) then random 4K read
+  (30s), ``concurrent_ops: 16``, two concurrent client processes (CBT compares
+  both ``prefill/`` and ``rand/``).
 
 **Crimson — 4K write** (``radosbench_4K_write.yaml``):
 
-- Write-only 4K bench (~3s), same cluster shape.
+- Warm-up prefill write (30s) then measured 4K write (30s, widened from
+  upstream 3s), same multi-shard replica-3 SeaStore cluster shape (CBT compares
+  both ``prefill/`` and ``write/``).
 
 Pass / fail rules
 ~~~~~~~~~~~~~~~~~
