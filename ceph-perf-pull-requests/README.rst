@@ -36,12 +36,17 @@ The ``ceph-perf`` project generates two freestyle jobs:
   workload from ``qa/suites/perf-basic/workloads/radosbench_4K_write.yaml``
 - ``ceph-perf-crimson`` — ``crimson-osd`` via ``run-cbt.sh``, workloads from
   ``src/test/crimson/cbt/radosbench_4K_{read,write}.yaml``. **Always SeaStore**
-  (never CyanStore). Prefers the **3 largest** unmounted NVMes when present
-  (pilot node ``o02``, see https://tracker.ceph.com/issues/78071 — so three
-  7.3T drives, never OS ``sda`` / small mounted disks). If fewer than 3 spare
-  NVMes exist, creates three ~32GiB sparse images under
-  ``$WORKSPACE/seastore-imgs/`` and attaches them with ``losetup`` (vstart
-  requires writable **block** devices — plain ``.img`` files are rejected).
+  (never CyanStore), configured as a **multi-shard, 3x-replicated** cluster
+  (3 OSDs × ``--crimson-smp 2`` = 6 Seastar reactors total, ``--memory 8G`` per
+  OSD so each reactor keeps a 4 GiB heap and Crimson's default 2 GiB
+  ``seastore_cachepin_size_pershard``, and explicit CBT pool ``replication: 3``
+  → ``size=3, min_size=2``). Prefers the **3 largest** unmounted NVMes when
+  present (pilot node ``o02``, see https://tracker.ceph.com/issues/78071 — so
+  three 7.3T drives, never OS ``sda`` / small mounted disks). If fewer than 3
+  spare NVMes exist, creates three 64GiB sparse images (~32GiB per reactor
+  shard) under ``$WORKSPACE/seastore-imgs/`` and attaches them with ``losetup``
+  (vstart requires writable **block** devices — plain ``.img`` files are
+  rejected).
 
 Both run on ``performance`` nodes, build ``ceph-main`` and the PR merge ref
 (``WITH_CRIMSON=ON``, ``vstart-base`` + ``crimson-osd``; compiler selection via
@@ -74,14 +79,21 @@ What the job does
 -----------------
 
 1. Prepares flavor-specific workload YAML(s) under ``$WORKSPACE/perf-workloads/``
-   (adds ``acceptable:`` with ~10% near-tolerance for compare.py). It also adds a
-   short-term **warm-up** ``prefill_time`` (>= the measured window, min 30s) so
-   the measurement does not run on a cold cluster: radosbench has no dedicated
-   warm-up phase, and a cold/absent prefill adds variance (and can leave a read
-   phase with no output). This applies to the crimson **read** workload and the
-   classic **perf-basic write** workload (crimson write is left as the checked-in
-   file). The prefill pass lands in ``prefill/`` and is not compared. The durable
-   fix belongs in CBT / the checked-in Ceph CBT YAML.
+   (adds ``acceptable:`` with ~10% near-tolerance for compare.py and replaces
+   monitoring profiles with ``top`` for EL10 compatibility). For crimson, it
+   makes ``cluster.pool_profiles.*.replication: 3`` explicit for CBT's
+   ``mkpool`` (``vstart.sh`` already defaults ``OSD=3`` pools to ``size=3,
+   min_size=2``, whereas CBT ignores string ``'replicated'``) and lengthens
+   ``write_time`` from 3s to 30s so the measured write phase is not a 3-second
+   burst. It also adds a short-term **warm-up** ``prefill_time`` (>= the
+   measured window, min 30s) across classic write, crimson read, and crimson
+   write so the measured phase does not run on a cold/unallocated cluster:
+   radosbench has no dedicated warm-up phase, and a cold/absent prefill adds
+   variance (and can leave a read phase with no output). Note that CBT's
+   ``Benchmark.evaluate()`` still evaluates and gates on the cold ``prefill/``
+   pass alongside the warmed measured phase (``rand/`` or ``write/``) whenever
+   ``prefill_time`` is set; skipping ``prefill/`` evaluation belongs in CBT /
+   the checked-in Ceph CBT YAML.
 2. For each of ``ceph-main`` and the PR merge ref: build once (reuse ``build/``
    for a second workload), run CBT, archive under
    ``{basedir}/{workload}/{store_tag}/<short-sha>/``.
@@ -96,13 +108,19 @@ images are detached only at job teardown. Compare regressions fail both the GitH
 check **and** the Jenkins build.
 
 An archive is treated as complete (reusable, and accepted after a run) only if
-the **measured** phase produced ``json_output.*`` (``write/``, ``rand/`` or
-``seq/`` — ``prefill/`` alone does not count). This prevents reusing a run that
-was SIGKILLed mid-read, which otherwise makes ``compare.py`` fail with
-``FileNotFoundError`` on a missing ``json_output``.
+``results/cbt_config.yaml`` and **measured**-phase ``json_output.*`` exist under
+``results/*/id-*/`` (``write/``, ``rand/`` or ``seq/`` — ``prefill/`` alone does
+not count). This prevents reusing a run that was SIGKILLed mid-read, which
+otherwise makes ``compare.py`` fail with ``FileNotFoundError`` on a missing
+``json_output``.
 
-``store_tag`` is ``classic`` or ``seastore`` so backends never reuse each
-other’s baselines.
+``store_tag`` is ``classic-<hash>`` or ``seastore-<hash>``, where ``<hash>`` is
+an 8-char SHA-256 digest of the generated ``perf-workloads/*.yaml`` files, the
+normalized ``run-cbt`` wrapper (including ``vstart.sh`` flags and SeaStore
+backend/device sizes), and the ``cbt`` checkout revision. Backends and any
+workload, wrapper, or CBT config change automatically land in a distinct
+baseline directory without manual tag suffixes, preventing stale-baseline
+``id-<sha1>`` mismatches.
 
 Developer guide: reading the results
 ------------------------------------
@@ -154,12 +172,17 @@ What each workload runs
 
 **Crimson — 4K random read** (``radosbench_4K_read.yaml``):
 
-- Prefill write (~3s) then random 4K read (~30s), ``concurrent_ops: 16``, 128 PGs.
-- Two concurrent client processes.
+- 3 OSDs × ``--crimson-smp 2`` (``--memory 8G`` per OSD) on SeaStore, explicit
+  replica-3 pool (128 PGs).
+- Warm-up prefill write (30s, widened from upstream 3s) then random 4K read
+  (30s), ``concurrent_ops: 16``, two concurrent client processes (CBT compares
+  both ``prefill/`` and ``rand/``).
 
 **Crimson — 4K write** (``radosbench_4K_write.yaml``):
 
-- Write-only 4K bench (~3s), same cluster shape.
+- Warm-up prefill write (30s) then measured 4K write (30s, widened from
+  upstream 3s), same multi-shard replica-3 SeaStore cluster shape (CBT compares
+  both ``prefill/`` and ``write/``).
 
 Pass / fail rules
 ~~~~~~~~~~~~~~~~~
@@ -201,11 +224,13 @@ Each job:
    ``$WORKSPACE/ceph-pr/{workload}/{store_tag}/<pr-short-sha>/``.
 4. Compares PR archives to main archives.
 
-If a matching **baseline** archive already exists and is **complete** (its
-measured phase has ``json_output.*``) on that node, the main CBT run is
-**reused** (PR-side archives are rebuilt each run because the ``ceph-pr``
-checkout wipes its workspace). When ``main`` moves, or the store backend
-changes (new ``store_tag``), you get a new baseline directory.
+If a matching **baseline** archive already exists and is **complete**
+(``results/cbt_config.yaml`` plus measured-phase ``json_output.*``) on that
+node, the main CBT run is **reused** (PR-side archives are rebuilt each run
+because the ``ceph-pr`` checkout wipes its workspace). When ``main`` moves, or
+any workload YAML, ``run-cbt`` wrapper flag, SeaStore backend/size, or ``cbt``
+revision changes (producing a new ``store_tag``), you get a new baseline
+directory.
 
 Teuthology YAML translation
 ---------------------------

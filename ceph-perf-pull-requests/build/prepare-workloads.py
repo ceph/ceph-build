@@ -7,12 +7,74 @@ Env:
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import yaml
+
+CRIMSON_SMP = 2
+# Scale Seastar per-OSD memory with reactor count (4 GiB per reactor, matching
+# upstream run-cbt.sh's single-shard `--memory 4G`) so each shard retains a
+# 4 GiB heap and Crimson's default 2 GiB seastore_cachepin_size_pershard.
+CRIMSON_MEMORY_PER_SHARD_GIB = 4
+CRIMSON_OSD_MEMORY_GIB = CRIMSON_MEMORY_PER_SHARD_GIB * CRIMSON_SMP
+CRIMSON_POOL_SIZE = 3
+CRIMSON_MIN_WRITE_TIME = 30
+
+
+def cbt_revision(cbt_dir: Path) -> str:
+    """Return a stable fingerprint of the checked-out CBT tree."""
+    if (cbt_dir / ".git").exists():
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(cbt_dir), "rev-parse", "HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pass
+    h = hashlib.sha256()
+    for rel in (
+        "compare.py",
+        "common.py",
+        "benchmarkfactory.py",
+        "benchmark/benchmark.py",
+        "benchmark/radosbench.py",
+    ):
+        p = cbt_dir / rel
+        if p.is_file():
+            h.update(rel.encode())
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def compute_config_hash(
+    yaml_files: list[Path],
+    wrapper_text: str,
+    cbt_dir: Path,
+) -> str:
+    """Return an 8-hex-char SHA-256 digest of workload YAMLs, wrapper, and CBT.
+
+    Keying ``store_tag`` on this digest invalidates cached ``cbt-results``
+    baselines whenever generated workload YAMLs, ``run-cbt`` wrapper flags,
+    SeaStore device backend/sizes, or the ``cbt`` checkout change — avoiding
+    ``id-<sha1>`` mismatches without manual ``store_tag`` version suffixes.
+    """
+    h = hashlib.sha256()
+    for yf in sorted(yaml_files, key=lambda p: p.name):
+        h.update(f"yaml:{yf.name}\n".encode())
+        h.update(yf.read_bytes())
+        h.update(b"\0")
+    h.update(b"wrapper:\n")
+    h.update(wrapper_text.encode())
+    h.update(b"\0cbt:\n")
+    h.update(cbt_revision(cbt_dir).encode())
+    return h.hexdigest()[:8]
 
 
 def inject_acceptable(doc: dict, acceptable: dict) -> None:
@@ -82,8 +144,10 @@ def warmup_write_prefill(doc: dict) -> str | None:
     cold cluster (cold caches/allocator, unallocated store) which adds variance.
     Per perf maintainer, add a prefill write pass (>= the measured write window,
     min 30s) before the measurement. radosbench runs prefill -> write for a
-    write_only test, so the measured 'write/' phase is unaffected while
-    'prefill/' warms the system. Durable fix belongs in CBT / the Ceph CBT YAML.
+    write_only test so 'write/' runs on a warmed cluster; note that CBT's
+    Benchmark.evaluate() still evaluates 'prefill/' alongside 'write/' until CBT
+    gains an option to skip prefill evaluation. Durable fix belongs in CBT / the
+    Ceph CBT YAML.
     """
     for task in doc.get("tasks") or []:
         if not isinstance(task, dict) or "cbt" not in task:
@@ -94,6 +158,57 @@ def warmup_write_prefill(doc: dict) -> str | None:
         warmup = max(current, write_time, 30)
         bench["prefill_time"] = warmup
         return f"write_warmup_prefill_time={current}->{warmup}"
+    raise SystemExit("no cbt/radosbench task found in workload YAML")
+
+
+def pin_pool_replication(doc: dict, size: int) -> str:
+    """Make integer replication explicit in CBT pool_profiles.
+
+    Upstream crimson CBT YAMLs set ``replication: 'replicated'``. With ``OSD=3``,
+    ``vstart.sh`` already defaults ``osd_pool_default_size`` to 3 (``min_size``
+    2), while CBT's ``Ceph.mkpool`` only runs ``osd pool set <pool> size <N>``
+    and ``min_size <N-1>`` when ``str(replication).isdigit()`` is true. Setting
+    integer ``size`` makes 3x replication explicit in ``cbt_config.yaml`` rather
+    than relying on ``vstart.sh`` defaults.
+    """
+    for task in doc.get("tasks") or []:
+        if not isinstance(task, dict) or "cbt" not in task:
+            continue
+        profiles = (
+            (task["cbt"].get("cluster") or {}).get("pool_profiles")
+        ) or {}
+        changes: list[str] = []
+        for prof_name, prof in profiles.items():
+            if not isinstance(prof, dict):
+                continue
+            prev = prof.get("replication")
+            if prev == "erasure" or "erasure_profile" in prof:
+                continue
+            prof["replication"] = size
+            changes.append(f"{prof_name}:{prev}->{size}")
+        if not changes:
+            raise SystemExit("no replicated pool_profile found in workload YAML")
+        return f"pool_replication={','.join(changes)}"
+    raise SystemExit("no cbt task found in workload YAML")
+
+
+def ensure_min_write_time(doc: dict, min_seconds: int) -> str | None:
+    """Ensure write-only CBT workloads measure for at least ``min_seconds``.
+
+    Upstream ``src/test/crimson/cbt/radosbench_4K_write.yaml`` sets
+    ``write_time: 3``, which is too short and noisy for PR regression gating.
+    """
+    for task in doc.get("tasks") or []:
+        if not isinstance(task, dict) or "cbt" not in task:
+            continue
+        bench = task["cbt"].setdefault("benchmarks", {}).setdefault("radosbench", {})
+        if not bench.get("write_only"):
+            return None
+        key = "write_time" if "write_time" in bench else "time"
+        current = int(bench.get(key, 300))
+        target = max(current, min_seconds)
+        bench[key] = target
+        return f"{key}={current}->{target}"
     raise SystemExit("no cbt/radosbench task found in workload YAML")
 
 
@@ -138,33 +253,45 @@ def main() -> int:
         note = use_top_monitoring(doc)
         if note:
             meta.append(f"radosbench_4K_write.yaml_{note}")
-        (out / "radosbench_4K_write.yaml").write_text(
-            yaml.safe_dump(doc, sort_keys=False)
-        )
+        write_out = out / "radosbench_4K_write.yaml"
+        write_out.write_text(yaml.safe_dump(doc, sort_keys=False))
+        written_yamls = [write_out]
+        wrapper_for_hash = (main_src / "src/script/run-cbt.sh").read_text()
         meta.append(f"write_yaml_source={src}")
         meta.append("workloads=write")
-        store_tag = "classic"
+        store_prefix = "classic"
         devs_file.write_text("")
     else:
+        written_yamls = []
         for name in ("radosbench_4K_read.yaml", "radosbench_4K_write.yaml"):
             src = main_src / "src/test/crimson/cbt" / name
             doc = yaml.safe_load(src.read_text())
             inject_acceptable(doc, acceptable)
+            meta.append(f"{name}_{pin_pool_replication(doc, CRIMSON_POOL_SIZE)}")
             note = warmup_read_prefill(doc)
             if note:
                 meta.append(f"{name}_{note}")
+            note = ensure_min_write_time(doc, CRIMSON_MIN_WRITE_TIME)
+            if note:
+                meta.append(f"{name}_{note}")
+                meta.append(f"{name}_{warmup_write_prefill(doc)}")
             note = use_top_monitoring(doc)
             if note:
                 meta.append(f"{name}_{note}")
-            (out / name).write_text(yaml.safe_dump(doc, sort_keys=False))
+            yaml_out = out / name
+            yaml_out.write_text(yaml.safe_dump(doc, sort_keys=False))
+            written_yamls.append(yaml_out)
             meta.append(f"{name}_source={src}")
         meta.append("workloads=read,write")
-        # Crimson always uses SeaStore (never CyanStore). Prefer 3 spare NVMes;
-        # otherwise create sparse images attached via losetup (vstart requires
-        # writable *block* devices — plain .img files are rejected, see
-        # ceph-perf-crimson #41: "All --seastore-devs must refer to writable
-        # block devices").
-        store_tag = "seastore"
+        meta.append(f"crimson_smp={CRIMSON_SMP}")
+        meta.append(f"crimson_osd_memory_gib={CRIMSON_OSD_MEMORY_GIB}")
+        meta.append(f"crimson_pool_size={CRIMSON_POOL_SIZE}")
+        # Crimson always uses SeaStore (never CyanStore) with multi-shard
+        # reactors. Prefer 3 spare NVMes; otherwise create sparse images
+        # attached via losetup (vstart requires writable *block* devices —
+        # plain .img files are rejected, see ceph-perf-crimson #41: "All
+        # --seastore-devs must refer to writable block devices").
+        store_prefix = "seastore"
         nvmes: list[tuple[int, str]] = []
         for line in os.popen(
             "lsblk -dn -b -o NAME,TYPE,SIZE,MOUNTPOINT"
@@ -187,16 +314,17 @@ def main() -> int:
         nvmes.sort(key=lambda t: (-t[0], t[1]))
         if len(nvmes) >= 3:
             chosen = [path for _, path in nvmes[:3]]
+            sizes_csv = ",".join(str(sz) for sz, _ in nvmes[:3])
+            seastore_dev_sig = f"nvme:{sizes_csv}"
             meta.append("seastore_backend=nvme")
-            meta.append(
-                "seastore_sizes_bytes="
-                + ",".join(str(sz) for sz, _ in nvmes[:3])
-            )
+            meta.append(f"seastore_sizes_bytes={sizes_csv}")
         else:
             img_dir = ws / "seastore-imgs"
             img_dir.mkdir(parents=True, exist_ok=True)
-            # ~32GiB sparse files (same order as upstream cyanstore memstore_device_bytes).
-            sparse_bytes = 34359738368
+            # ~32GiB per reactor shard: BlockSegmentManager::make_superblock
+            # divides the device evenly across seastar::this_smp_shard_count().
+            sparse_bytes = 34359738368 * CRIMSON_SMP
+            seastore_dev_sig = f"loop:{sparse_bytes}"
             chosen = []
             for i in range(3):
                 img = img_dir / f"osd-{i}.img"
@@ -246,22 +374,31 @@ def main() -> int:
             "           --crimson --nodaemon --redirect-output \\\n"
             '           --osd-args "--memory 4G"'
         )
-        new = (
-            "MDS=0 MGR=1 OSD=3 MON=1 $source_dir/src/vstart.sh -n -X \\\n"
-            f"           --without-dashboard --seastore --seastore-devs {devs} \\\n"
-            "           --crimson --nodaemon --redirect-output \\\n"
-            '           --osd-args "--memory 4G"'
-        )
+
+        def vstart_block(seastore_devs: str) -> str:
+            return (
+                "MDS=0 MGR=1 OSD=3 MON=1 $source_dir/src/vstart.sh -n -X \\\n"
+                f"           --without-dashboard --seastore --seastore-devs {seastore_devs} \\\n"
+                f"           --crimson --crimson-smp {CRIMSON_SMP} --nodaemon --redirect-output \\\n"
+                f'           --osd-args "--memory {CRIMSON_OSD_MEMORY_GIB}G"'
+            )
+
         if old not in src_sh:
             raise SystemExit(
                 "run-cbt.sh cyanstore vstart block not found; cannot enable SeaStore"
             )
         wrap = ws / "run-cbt-seastore.sh"
-        wrap.write_text(src_sh.replace(old, new, 1))
+        wrap.write_text(src_sh.replace(old, vstart_block(devs), 1))
         wrap.chmod(0o755)
+        # Normalize device node names (e.g. /dev/nvme0n1 vs /dev/nvme1n1 across
+        # reboots, or /dev/loop0 vs /dev/loop3) to backend + device sizes so
+        # transient kernel numbering does not bust the baseline cache.
+        wrapper_for_hash = src_sh.replace(old, vstart_block(seastore_dev_sig), 1)
         devs_file.write_text("\n".join(chosen) + "\n")
         meta.append(f"seastore_devs={devs}")
 
+    config_hash = compute_config_hash(written_yamls, wrapper_for_hash, ws / "cbt")
+    store_tag = f"{store_prefix}-{config_hash}"
     (ws / "perf-store-tag").write_text(store_tag + "\n")
     meta_path = ws / "perf-meta.txt"
     meta_path.write_text(
@@ -270,6 +407,7 @@ def main() -> int:
                 f"flavor={flavor}",
                 f"node={os.uname().nodename}",
                 f"store={store_tag}",
+                f"config_hash={config_hash}",
                 *meta,
                 "acceptable_near=0.10",
             ]

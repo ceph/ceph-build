@@ -24,15 +24,16 @@ store_tag=$(cat "${WORKSPACE}/perf-store-tag")
 # Layout: $ARCHIVE_BASEDIR/$WORKLOAD/$store_tag/<short-sha>/
 archive_dir="${ARCHIVE_BASEDIR}/${WORKLOAD}/${store_tag}/$(git rev-parse --short HEAD)"
 
-# An archive counts as complete only if the *measured* phase produced JSON
-# output. radosbench writes json_output.<proc>.<host> under the phase dir
-# (write/, rand/, seq/); the prefill warm-up writes it under prefill/. A run
-# SIGKILLed mid-read (or an old/partial baseline) can leave prefill/ with no
-# measured output; reusing/accepting that makes compare.py die later with
-# FileNotFoundError on the missing json_output. Ignore prefill/ so such
-# archives are re-run, not trusted.
+# An archive counts as complete only if cbt_config.yaml and measured-phase JSON
+# output exist under results/*/id-*/. radosbench writes json_output.<proc>.<host>
+# under the phase dir (write/, rand/, seq/); the prefill warm-up writes it under
+# prefill/. A run SIGKILLed mid-read (or an old/partial baseline) can leave
+# prefill/ with no measured output; reusing/accepting that makes compare.py die
+# later with FileNotFoundError on the missing json_output. Ignore prefill/ so
+# such archives are re-run, not trusted.
 archive_is_complete() {
-    test -n "$(find "$1" -type f -name 'json_output.*' \
+    test -s "$1/results/cbt_config.yaml" && \
+    test -n "$(find "$1/results" -type f -path '*/id-*/*' -name 'json_output.*' \
         -not -path '*/prefill/*' -print -quit 2>/dev/null)"
 }
 
