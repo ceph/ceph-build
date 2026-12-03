@@ -52,7 +52,6 @@
       - 'envinject'
       - 'envinject-api'
       - 'external-monitor-job'
-      - 'ghprb'
       - 'git'
       - 'git-client'
       - 'github'
