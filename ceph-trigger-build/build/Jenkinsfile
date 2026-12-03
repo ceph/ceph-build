@@ -36,6 +36,103 @@ def pretty(obj) {
 // we can append to it later, as there is no way to read it.
 @Field def description = "";
 
+// A pusher may trigger at most rateLimitPushes builds per
+// rateLimitWindowMinutes. Pushes over the limit end as NOT_BUILT.
+@Field def rateLimitPushes = 4
+@Field def rateLimitWindowMinutes = 60
+// GitHub logins the limit does not apply to
+@Field def rateLimitExemptPushers = []
+// Abort running builds of older commits of the pushed branch
+@Field def supersedeOlderBuilds = true
+// How many of the newest builds to search for superseded ones
+@Field def supersedeSearchDepth = 200
+// Set when this push is over the limit; skips the trigger stage
+@Field def rateLimited = false
+
+// Start times of this pusher's earlier pushes since cutoff that triggered a
+// build, newest first. Pushes still being handled count: they are older than
+// this one and get to trigger first.
+@NonCPS
+def recentPushTimes(String pusher, long cutoff) {
+  def times = []
+  def suffix = " by ${pusher}".toString()
+  for (def b = currentBuild.previousBuild; b != null; b = b.previousBuild) {
+    if ( b.startTimeInMillis < cutoff ) {
+      break
+    }
+    if ( b.result != null && b.result != 'SUCCESS' ) {
+      continue
+    }
+    for (def cause : b.buildCauses) {
+      if ( cause.shortDescription?.endsWith(suffix) ) {
+        times << b.startTimeInMillis
+        break
+      }
+    }
+  }
+  return times
+}
+
+// Returns true, and marks this build NOT_BUILT, when the pusher is over the
+// limit.
+def checkRateLimit() {
+  def pusher = env.pusher
+  if ( !pusher || pusher in rateLimitExemptPushers ) {
+    return false
+  }
+  long windowMs = rateLimitWindowMinutes * 60 * 1000L
+  long now = currentBuild.startTimeInMillis
+  def times = recentPushTimes(pusher, now - windowMs)
+  println("${pusher} has ${times.size()} earlier pushes in the last ${rateLimitWindowMinutes} minutes (limit ${rateLimitPushes})")
+  if ( times.size() < rateLimitPushes ) {
+    return false
+  }
+  // A slot frees up when the oldest push still counted leaves the window
+  long waitMs = times[rateLimitPushes - 1] + windowMs - now
+  int waitMinutes = (waitMs + 59999) / 60000
+  def message = "Rate limited: ${pusher} reached the limit of ${rateLimitPushes} builds per ${rateLimitWindowMinutes} minutes. Nothing was built for this push; push again in ${waitMinutes} minutes."
+  println(message)
+  description = "${message}\n<br />${description}"
+  buildDescription(description.trim())
+  currentBuild.result = 'NOT_BUILT'
+  return true
+}
+
+// Abort running builds of jobName, older than build newNumber, that are
+// building another commit of branch. Returns their build numbers. Only
+// builds of ceph-ci.git count: builds of ceph.git use the same branch names.
+@NonCPS
+def abortSupersededBuilds(String jobName, String branch, String sha1, int newNumber) {
+  def aborted = []
+  def job = jenkins.model.Jenkins.get().getItemByFullName(jobName)
+  if ( job == null ) {
+    return aborted
+  }
+  def searched = 0
+  for (def b : job.getBuilds()) {
+    if ( ++searched > supersedeSearchDepth ) {
+      break
+    }
+    if ( b.getNumber() >= newNumber || !b.isBuilding() ) {
+      continue
+    }
+    def buildParams = b.getAction(hudson.model.ParametersAction.class)
+    if ( buildParams?.getParameter("BRANCH")?.getValue()?.toString() != branch ) {
+      continue
+    }
+    if ( buildParams.getParameter("SHA1")?.getValue()?.toString() == sha1 ) {
+      continue
+    }
+    def repo = buildParams.getParameter("CEPH_REPO")?.getValue()?.toString()
+    if ( repo && !repo.endsWith("/ceph-ci") ) {
+      continue
+    }
+    b.getExecutor()?.interrupt(hudson.model.Result.ABORTED)
+    aborted << b.getNumber()
+  }
+  return aborted
+}
+
 // This encodes the same logic as the ceph-dev-new-trigger job.
 // It returns a list of one or more parameter sets.
 // For ceph-dev-pipeline, only one set is returned.
@@ -158,7 +255,22 @@ pipeline {
         }
       }
     }
+    stage("Rate limit") {
+      steps {
+        script {
+          // Fail open: an error here must not stop builds from being triggered
+          try {
+            rateLimited = checkRateLimit()
+          } catch (Exception e) {
+            println("rate limit check failed, not limiting: ${e}")
+          }
+        }
+      }
+    }
     stage("Trigger job") {
+      when {
+        expression { return !rateLimited }
+      }
       steps {
         script {
           for (paramsMap in paramMaps) {
@@ -179,6 +291,17 @@ pipeline {
               )
               buildId = triggeredBuild.getId()
               println("triggered pipeline: ${pretty(paramsMap)}")
+              if ( supersedeOlderBuilds ) {
+                try {
+                  def aborted = abortSupersededBuilds(job, paramsMap.BRANCH, paramsMap.SHA1, triggeredBuild.getNumber())
+                  if ( aborted ) {
+                    println("aborted superseded ${job} builds of ${paramsMap.BRANCH}: ${aborted.join(' ')}")
+                    description += "superseded ${job} ${aborted.join(' ')}\n<br />"
+                  }
+                } catch (Exception e) {
+                  println("could not abort superseded builds: ${e}")
+                }
+              }
             } else {
               def legacy_trigger_enabled = Jenkins.instance.getItem("ceph-dev-new-trigger").isBuildable();
               if ( legacy_trigger_enabled ) {

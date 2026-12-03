@@ -8,6 +8,13 @@ This pipeline's role is to:
 3. Trigger the appropriate Jenkins job/pipeline using default parameters based on the branch name, defined parameters via [git trailers](https://git-scm.com/docs/git-interpret-trailers), or a combination of both.
 
 
+### Rate Limiting
+
+- Each pusher can trigger 4 builds per 60 minutes.  A push over the limit is not built: its ceph-trigger-build run ends as `NOT_BUILT` and the run's description says how long to wait before pushing again.
+- A push to a branch aborts the ceph-dev-pipeline builds still running for older commits of that branch.  Builds of other branches, and builds of ceph.git, are left alone.
+
+Both are set at the top of the [Jenkinsfile](build/Jenkinsfile) (`rateLimitPushes`, `rateLimitWindowMinutes`, `rateLimitExemptPushers`, `supersedeOlderBuilds`).
+
 ### Git Trailer Parameters
 
 - All parameters are optional.  For example, if you only want to build packages on `x86_64` for a branch targeted at `tentacle`, tentacle's default distros are `jammy centos9 windows` so a pipeline would be triggered to build x86_64 packages of each distro.
