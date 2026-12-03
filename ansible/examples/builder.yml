@@ -292,6 +292,7 @@
           - podman
           - skopeo
           - locales
+          - time
         tmp_cleaner_name: tmpreaper
         tmp_cleaner_args: "--runtime=0 14d /tmp/"
       when: ansible_os_family == "Debian"
@@ -395,6 +396,7 @@
           - libffi-devel
           - tmpwatch
           - glibc-langpack-en
+          - time
         tmp_cleaner_name: tmpwatch
         tmp_cleaner_args: "14d /tmp/"
       when: ansible_os_family == "RedHat"
@@ -510,6 +512,7 @@
           - rpm-build
           - rpmdevtools
           - tig
+          - time
           - wget 
           # obs requirements
           - osc
