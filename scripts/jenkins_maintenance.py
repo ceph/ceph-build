@@ -165,10 +165,12 @@ def same_params(a, b):
 
 def started_since(jk, job_path_, params, since):
     """True if the job already has a newer build with the same parameters."""
-    tree = "builds[number,timestamp,actions[parameters[name,value]]]{0,30}"
-    for b in jk.get_json(job_path_, tree).get("builds") or []:
-        if b["timestamp"] > since and same_params(
-                parameters(b.get("actions"))[0], params):
+    # allBuilds: "builds" stops at 100, and a drained queue can start more
+    tree = "allBuilds[number,timestamp,actions[parameters[name,value]]]{0,500}"
+    for b in jk.get_json(job_path_, tree).get("allBuilds") or []:
+        if b["timestamp"] <= since:
+            break
+        if same_params(parameters(b.get("actions"))[0], params):
             return b["number"]
     return None
 
