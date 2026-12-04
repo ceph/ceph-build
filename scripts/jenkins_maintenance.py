@@ -158,30 +158,34 @@ def stop(jk, args):
     sys.exit(1 if todo else 0)
 
 
+def same_params(a, b):
+    """Jenkins drops parameters a job does not define, so compare the rest."""
+    return all(a[k] == b[k] for k in set(a) & set(b)) and bool(a) == bool(b)
+
+
 def started_since(jk, job_path_, params, since):
     """True if the job already has a newer build with the same parameters."""
     tree = "builds[number,timestamp,actions[parameters[name,value]]]{0,30}"
     for b in jk.get_json(job_path_, tree).get("builds") or []:
-        if b["timestamp"] > since and parameters(b.get("actions"))[0] == params:
+        if b["timestamp"] > since and same_params(
+                parameters(b.get("actions"))[0], params):
             return b["number"]
     return None
 
 
 def relaunch(jk, args):
     rec = json.load(open(args.file))
+    current = record_queue(jk)
     items = [("running", r) for r in rec["running"] if not r["matrix_child"]]
     if args.queue:
-        current = {(q["job_path"], json.dumps(q["params"], sort_keys=True))
-                   for q in record_queue(jk)}
-        for q in rec["queue"]:
-            key = (q["job_path"], json.dumps(q["params"], sort_keys=True))
-            if key in current:
-                print("skip queued %s: still in the queue" % q["job"])
-            else:
-                items.append(("queued", q))
+        items += [("queued", q) for q in rec["queue"]]
     for kind, r in items:
         label = "%s %s%s" % (kind, r["job"],
                              " #%d" % r["number"] if "number" in r else "")
+        if any(q["job_path"] == r["job_path"]
+               and same_params(q["params"], r["params"]) for q in current):
+            print("skip %s: in the queue" % label)
+            continue
         since = r.get("started", rec["recorded"])
         dup = started_since(jk, r["job_path"], r["params"], since)
         if dup:
