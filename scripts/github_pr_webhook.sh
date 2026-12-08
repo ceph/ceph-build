@@ -10,6 +10,9 @@
 #   PR_STATUS_LABEL    text in the status description (default: the context)
 #   PR_REPO            owner/name (default ceph/ceph)
 #   STATUS_PREFIX      prepended to the context while testing
+#   PR_STATUS_FILE     if set, no EXIT trap: the status details are written
+#                      there and the caller finishes the status with
+#                      github_pr_final_status.sh (pipeline jobs)
 
 ghprbGhRepository="${PR_REPO:-ceph/ceph}"
 ghprbPullId="${ghprbPullId:-${pr_number:-}}"
@@ -76,5 +79,11 @@ echo "PR ${ghprbGhRepository}#${ghprbPullId} (${ghprbSourceBranch} -> ${ghprbTar
 export FORCE_GITHUB_PR_STATUS=true
 pr_status_context="${STATUS_PREFIX:-}${PR_STATUS_CONTEXT}"
 pr_status_label="${PR_STATUS_LABEL:-$PR_STATUS_CONTEXT}"
-trap 'report_github_pr_status $? "$pr_status_context" "$pr_status_label"' EXIT
+if [ -n "${PR_STATUS_FILE:-}" ]; then
+    jq -n --arg repo "$ghprbGhRepository" --arg sha "$ghprbActualCommit" \
+        --arg context "$pr_status_context" --arg label "$pr_status_label" \
+        '{repo: $repo, sha: $sha, context: $context, label: $label}' > "$PR_STATUS_FILE"
+else
+    trap 'report_github_pr_status $? "$pr_status_context" "$pr_status_label"' EXIT
+fi
 update_github_pr_status "pending" "${pr_status_label} running" "$pr_status_context"

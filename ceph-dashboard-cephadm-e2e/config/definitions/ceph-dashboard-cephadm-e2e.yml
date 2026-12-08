@@ -1,9 +1,7 @@
 - job:
     name: ceph-dashboard-cephadm-e2e
-    project-type: freestyle
-    defaults: global
+    project-type: pipeline
     concurrent: true
-    node: huge && noble && x86_64
     display-name: 'ceph: Dashboard + Cephadm E2E'
     description: |
       Dashboard + cephadm e2e tests for a ceph.git PR.  Fired by the generic
@@ -13,9 +11,6 @@
       someone comments "jenkins test dashboard cephadm" on a PR.  Can also be run manually by setting
       ghprbPullId.
     quiet-period: 5
-    block-downstream: false
-    block-upstream: false
-    retry-count: 3
     properties:
       - build-discarder:
           days-to-keep: 15
@@ -26,10 +21,6 @@
           url: https://github.com/ceph/ceph/
       - rebuild:
           auto-rebuild: true
-      - inject:
-          properties-content: |
-            TERM=xterm
-            PR_STATUS_CONTEXT=ceph dashboard cephadm e2e tests
 
     parameters:
       - string:
@@ -87,76 +78,16 @@
           regex-filter-expression: "(?is)^ceph/ceph:((opened|reopened|synchronize):::[^:]*(?<![\\w-])(cephadm|dashboard)(?![\\w-])[^:]*:.*|labeled:(cephadm|dashboard)::.*|created::https.*jenkins\\s+test\\s+dashboard\\s+cephadm\\b.*)$"
           cause: "GitHub $action by $sender for PR $ghprbPullId$pr_number"
 
-    scm:
-      - git:
-          url: https://github.com/ceph/ceph.git
-          browser: githubweb
-          browser-url: https://github.com/ceph/ceph/
-          branches:
-            - origin/pr/${{ghprbPullId}}${{pr_number}}/merge
-          refspec: +refs/pull/${{ghprbPullId}}${{pr_number}}/*:refs/remotes/origin/pr/${{ghprbPullId}}${{pr_number}}/*
-          changelog-against:
-            remote: origin
-            branch: main
-          timeout: 20
-          skip-tag: true
-          shallow-clone: true
-          depth: 50
-          wipe-workspace: true
-
-      - git:
-          url: https://github.com/ceph/ceph-build.git
-          browser: githubweb
-          browser-url: https://github.com/ceph/ceph-build/
-          branches:
-            - main
-          basedir: ceph-build
-
-    builders:
-      - shell:
-          !include-raw-verbatim:
-            - ../../../scripts/build_utils.sh
-            - ../../../scripts/github_pr_webhook.sh
-            - ../../../scripts/setup_container_runtime.sh
-            - ../../../scripts/dashboard/install-e2e-test-deps.sh
-            - ../../../scripts/dashboard/install-cephadm-e2e-deps.sh
-            - ../../build/build
-
-    wrappers:
-      - inject-passwords:
-          global: true
-          mask-password-params: true
-      - credentials-binding:
-          - username-password-separated:
-              credential-id: github-app-ceph-jenkins
-              username: GITHUB_USER
-              password: GITHUB_PASS
-          - username-password-separated:
-              credential-id: github-app-ceph-jenkins
-              username: GITHUB_STATUS_USER
-              password: GITHUB_STATUS_TOKEN
-          - text:
-              credential-id: cd-cypress-record-key
-              variable: CYPRESS_RECORD_KEY
-      - ansicolor
-
-    publishers:
-      - archive:
-          artifacts: 'logs/**'
-          allow-empty: true
-          latest-only: false
-
-      - junit:
-          results: 'src/pybind/mgr/dashboard/frontend/cypress/reports/results-*.xml'
-          allow-empty-results: true
-
-      - postbuildscript:
-          builders:
-            - role: SLAVE
-              build-on:
-                - SUCCESS
-                - UNSTABLE
-                - FAILURE
-                - ABORTED
-              build-steps:
-                - shell: "${{WORKSPACE}}/ceph-build/ceph-dashboard-cephadm-e2e/build/cleanup"
+    pipeline-scm:
+      scm:
+        - git:
+            url: https://github.com/ceph/ceph-build
+            branches:
+              - main
+            shallow-clone: true
+            submodule:
+              disable: true
+            wipe-workspace: true
+      script-path: ceph-dashboard-cephadm-e2e/build/Jenkinsfile
+      lightweight-checkout: true
+      do-not-fetch-tags: true

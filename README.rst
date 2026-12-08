@@ -145,6 +145,12 @@ commit status named by ``PR_STATUS_CONTEXT`` for the whole build.  Set
 ``STATUS_PREFIX`` (e.g. ``test/``) when running a copy of the job against a
 real PR so the real status context is left alone.
 
+A GitHub App token bound at build start expires within the hour, so a job
+that runs longer cannot post its final status from the preamble's EXIT trap.
+Such jobs are pipelines (``ceph-dashboard-cephadm-e2e``): they set
+``PR_STATUS_FILE`` and finish the status with
+``scripts/github_pr_final_status.sh`` under a fresh credential binding.
+
 "Document" Jobs
 ---------------
 Some jobs don't actually run code; they simply build a project's documentation
