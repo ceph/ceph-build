@@ -44,6 +44,7 @@ import groovy.transform.Field
   "make-check-arm64": "make check (arm64)",
   "api":              "ceph API tests",
   "windows":          "ceph windows tests",
+  "dashboard":        "ceph dashboard tests",
 ]
 
 // Target-branch restrictions, same as the old freestyle jobs' whitelists.
@@ -79,6 +80,7 @@ import groovy.transform.Field
 @Field boolean run_make_check_arm64 = false
 @Field boolean run_api = false
 @Field boolean run_windows = false
+@Field boolean run_dashboard = false
 @Field boolean build_cached = false
 // true once prepare has resolved the PR and decided which legs run
 @Field boolean prepared = false
@@ -248,6 +250,7 @@ def finalizePendingStatuses(String state, String description) {
       "make-check-arm64": run_make_check_arm64,
       "api": run_api,
       "windows": run_windows,
+      "dashboard": run_dashboard,
     ]
   } else {
     will_run = params.CHECKS.tokenize(" ").findAll { contexts[it] }
@@ -410,6 +413,7 @@ def doPrepare() {
   env.HEAD_SHA = pr_data.head.sha
   env.ghprbTargetBranch = pr_data.base.ref
   env.ghprbActualCommit = env.HEAD_SHA
+  env.ghprbPullTitle = pr_data.title
   // Pin the target branch head once; checkoutCephPr() merges the PR head
   // onto exactly this sha on every leg, so all legs build one identical
   // tree and the S3 cache is keyed by precisely its two inputs.  Keying by
@@ -489,6 +493,10 @@ def doPrepare() {
       api_branches.any { env.ghprbTargetBranch ==~ it }
   run_windows = wantCheck("windows") && !qa_skip &&
       windows_branches.contains(env.ghprbTargetBranch)
+  // Same skips as the old ceph-dashboard-pull-requests job: qa/-only yes,
+  // src/script/-only no.
+  def dashboard_skip = heavy_skip || changes.QA_ONLY == "true"
+  run_dashboard = wantCheck("dashboard") && !dashboard_skip
   prepared = true
 
   // Post pending for every leg that will run NOW, from the small node we're
@@ -503,6 +511,7 @@ def doPrepare() {
     "make-check-arm64": run_make_check_arm64,
     "api": run_api,
     "windows": run_windows,
+    "dashboard": run_dashboard,
   ].each { key, will_run ->
     if (will_run) {
       postStatus(key, "pending", "queued, waiting for an available builder")
@@ -528,6 +537,9 @@ def doPrepare() {
   if (wantCheck("windows") && qa_skip &&
       windows_branches.contains(env.ghprbTargetBranch)) {
     postStatus("windows", "success", "no need to run windows tests for this change")
+  }
+  if (wantCheck("dashboard") && dashboard_skip) {
+    postStatus("dashboard", "success", "no need to run dashboard tests for this change")
   }
 }
 
@@ -613,6 +625,9 @@ def postTestLegStatuses(String description) {
   }
   if (run_api) {
     postStatus("api", "pending", description)
+  }
+  if (run_dashboard) {
+    postStatus("dashboard", "pending", description)
   }
 }
 
@@ -842,6 +857,34 @@ def postApiTerminalStatus(Map results) {
   }
 }
 
+// The dashboard frontend e2e (Cypress) tests, on two vstart clusters started
+// from the shared build tree.  "bwc -e build" tops the tree up to the vstart
+// target: the shared build stops at "tests", which leaves out the compiled
+// frontend.  Cypress runs its bundled Electron (the script's default
+// device), so the container needs Electron's libraries but no browser.
+// The trailing "exit" keeps bash as the container's PID 1 to reap the
+// daemons the script's teardown kills; stop.sh waits forever on zombies.
+def doDashboardTests() {
+  withStatus("dashboard", "ceph dashboard tests") {
+    restoreBuildTree()
+    withCredentials([string(credentialsId: "cd-cypress-record-key",
+                            variable: "CYPRESS_RECORD_KEY")]) {
+      sh(
+        label: "run dashboard e2e tests",
+        script: bwcPreamble("x86_64") + """
+          cd ceph
+          ${writeBwcEnvFile()}
+          bwc_login
+          bwc 2 -e build
+          export CYPRESS_ARGS="--record --key \$CYPRESS_RECORD_KEY --tag \$ghprbTargetBranch"
+          export COMMIT_INFO_MESSAGE="\$ghprbPullTitle"
+          bwc 3 --extra=-eCYPRESS_ARGS --extra=-eCOMMIT_INFO_MESSAGE -e custom -- "apt-get update && apt-get install -y sudo jq procps psmisc xvfb xauth libgtk-3-0 libnss3 libgbm1 libxss1 libxtst6 libnotify4 python3-requests python3-openssl python3-jinja2 python3-jwt python3-scipy python3-routes && (apt-get install -y libasound2 || apt-get install -y libasound2t64) && cd src/pybind/mgr/dashboard && timeout 7200 ./run-frontend-e2e-tests.sh; exit"
+        """
+      )
+    }
+  }
+}
+
 def doWindowsTests() {
   logNode()
   checkoutCephBuild()
@@ -892,7 +935,7 @@ def doWindowsTests() {
 // artifacts.  Legs stash instead, and this lone archiveArtifacts call
 // ships everything at once.
 def archiveLegArtifacts() {
-  if (!run_windows && !run_api) {
+  if (!run_windows && !run_api && !run_dashboard) {
     return
   }
   node("small") {
@@ -908,7 +951,8 @@ def archiveLegArtifacts() {
           unstash(name)
         }
       }
-      archiveArtifacts(artifacts: "artifacts/**, api-logs-*/ceph/build/out/*.log",
+      archiveArtifacts(artifacts: "artifacts/**, api-logs-*/ceph/build/out/*.log, " +
+                                  "ceph/build/run/*/out/*.log",
                        allowEmptyArchive: true)
       deleteDir()
     }
@@ -1025,7 +1069,7 @@ pipeline {
           }
         }
         stage("build and test") {
-          when { beforeAgent true; expression { run_make_check || run_api } }
+          when { beforeAgent true; expression { run_make_check || run_api || run_dashboard } }
           stages {
             stage("build ceph") {
               agent { label "huge && x86_64 && installed-os-noble && sepia" }
@@ -1048,6 +1092,9 @@ pipeline {
                     }
                     if (run_api) {
                       postStatus("api", "failure", "the ceph build failed")
+                    }
+                    if (run_dashboard) {
+                      postStatus("dashboard", "failure", "the ceph build failed")
                     }
                     throw e
                   }
@@ -1123,6 +1170,29 @@ pipeline {
                         }
                       }
                       parallel shards
+                    }
+                  }
+                  if (run_dashboard) {
+                    legs["ceph dashboard tests"] = {
+                      node("huge && x86_64 && installed-os-noble && sepia") {
+                        try {
+                          doDashboardTests()
+                        } finally {
+                          junit(
+                            testResults: "ceph/src/pybind/mgr/dashboard/frontend/cypress/reports/results-*.xml",
+                            allowEmptyResults: true,
+                          )
+                          // Archived by archiveLegArtifacts in the pipeline post{}.
+                          stash(name: "dashboard-logs",
+                                includes: "ceph/build/run/*/out/*.log",
+                                allowEmpty: true)
+                          leg_stashes.add("dashboard-logs")
+                          sh """#!/bin/bash
+                            podman rm -f ceph_build 2>/dev/null || true
+                            podman unshare chown -R 0:0 "\$WORKSPACE"/ceph 2>/dev/null || true
+                          """
+                        }
+                      }
                     }
                   }
                   if (legs) {

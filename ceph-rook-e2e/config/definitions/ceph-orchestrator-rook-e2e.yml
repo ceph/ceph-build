@@ -42,7 +42,7 @@
           default: ''
           description: "Prefix for the GitHub status context (e.g. 'test/' while testing, so the real context isn't touched)"
 
-    # See ceph-dashboard-pull-requests for how the trigger works.
+    # See ceph-dashboard-cephadm-e2e for how the trigger works.
     triggers:
       - generic-webhook-trigger:
           token-credential-id: pr-check-trigger-token
