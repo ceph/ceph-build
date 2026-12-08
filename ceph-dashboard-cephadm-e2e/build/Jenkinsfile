@@ -1,0 +1,103 @@
+// Runs the job's shell scripts the way the freestyle job did (one
+// concatenated script) and posts the final commit status with a credential
+// bound at that moment.
+
+import groovy.transform.Field
+
+@Field String final_state = "failure"
+
+def withGithubCreds(Closure body) {
+  withCredentials([
+    usernamePassword(credentialsId: "github-app-ceph-jenkins",
+                     usernameVariable: "GITHUB_USER", passwordVariable: "GITHUB_PASS"),
+    usernamePassword(credentialsId: "github-app-ceph-jenkins",
+                     usernameVariable: "GITHUB_STATUS_USER", passwordVariable: "GITHUB_STATUS_TOKEN"),
+  ]) {
+    body()
+  }
+}
+
+pipeline {
+  agent { label "huge && noble && x86_64" }
+  options {
+    skipDefaultCheckout()
+    ansiColor("xterm")
+  }
+  environment {
+    TERM = "xterm"
+    PR_STATUS_CONTEXT = "ceph dashboard cephadm e2e tests"
+    PR_STATUS_FILE = "${WORKSPACE}/pr_status.json"
+  }
+  stages {
+    stage("checkout") {
+      steps {
+        script {
+          def pr = env.ghprbPullId ?: env.pr_number
+          if (!pr) {
+            error("no PR number (ghprbPullId or pr_number)")
+          }
+          retry(3) {
+            deleteDir()
+            checkout scmGit(
+              branches: [[name: "origin/pr/${pr}/merge"]],
+              userRemoteConfigs: [[
+                url: "https://github.com/ceph/ceph.git",
+                refspec: "+refs/pull/${pr}/*:refs/remotes/origin/pr/${pr}/*",
+              ]],
+              extensions: [
+                cloneOption(shallow: true, depth: 50, timeout: 20),
+                checkoutOption(timeout: 20),
+              ],
+            )
+          }
+          dir("ceph-build") {
+            checkout scm
+          }
+        }
+      }
+    }
+    stage("cephadm e2e tests") {
+      steps {
+        script {
+          withGithubCreds {
+            withCredentials([string(credentialsId: "cd-cypress-record-key", variable: "CYPRESS_RECORD_KEY")]) {
+              sh '''#!/bin/bash
+                job=$(mktemp)
+                cd ceph-build
+                cat scripts/build_utils.sh \
+                    scripts/github_pr_webhook.sh \
+                    scripts/setup_container_runtime.sh \
+                    scripts/dashboard/install-e2e-test-deps.sh \
+                    scripts/dashboard/install-cephadm-e2e-deps.sh \
+                    ceph-dashboard-cephadm-e2e/build/build > "$job"
+                cd "$WORKSPACE"
+                bash "$job"
+                rc=$?
+                rm -f "$job"
+                exit $rc
+              '''
+            }
+          }
+          final_state = "success"
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts(artifacts: "logs/**", allowEmptyArchive: true)
+      junit(
+        testResults: "src/pybind/mgr/dashboard/frontend/cypress/reports/results-*.xml",
+        allowEmptyResults: true,
+      )
+      script {
+        if (fileExists("ceph-build/ceph-dashboard-cephadm-e2e/build/cleanup")) {
+          withGithubCreds {
+            sh "bash ceph-build/scripts/github_pr_final_status.sh ${final_state}"
+          }
+          sh "bash ceph-build/ceph-dashboard-cephadm-e2e/build/cleanup"
+        }
+      }
+    }
+  }
+}
