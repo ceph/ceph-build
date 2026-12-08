@@ -46,7 +46,7 @@
       - string:
           name: CHECKS
           default: "signed submodules make-check make-check-arm64 api windows"
-          description: "Which checks to run (space-separated): signed, submodules, make-check, make-check-arm64, api, windows"
+          description: "Which checks to run (space-separated): signed, submodules, make-check, make-check-arm64, api, windows, dashboard (dashboard is not in the default: the trigger adds it for PRs labelled dashboard)"
 
       - string:
           name: DISTRO_BASE

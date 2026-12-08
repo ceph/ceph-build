@@ -44,7 +44,13 @@
           default: ''
           description: "Prefix for the GitHub status context (e.g. 'test/' while testing, so the real context isn't touched)"
 
-    # See ceph-dashboard-pull-requests for how the trigger works.
+    # Same shared ceph/ceph webhook as ceph-pr-pipeline-trigger, matched by
+    # the pr-check-trigger-token credential only (no plain-text token, so the
+    # job cannot be invoked without the secret).  Authorization (author or
+    # commenter permission / ci-approved label) is checked by
+    # scripts/github_pr_webhook.sh.  The PR number comes from the payload's
+    # pull_request.number or issue.number, whichever the event carries, which
+    # the SCM branch spec below picks up.
     triggers:
       - generic-webhook-trigger:
           token-credential-id: pr-check-trigger-token

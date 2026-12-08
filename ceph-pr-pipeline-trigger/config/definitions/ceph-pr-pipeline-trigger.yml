@@ -93,8 +93,9 @@
           regex-filter-text: $action:$label_name:$pr_url:$issue_is_pr:$comment_body
           # Accept:
           #  - pull_request opened/reopened/synchronize (pr_url non-empty)
-          #  - pull_request labeled, but only for the ci-approved label
+          #  - pull_request labeled, but only for the ci-approved and
+          #    dashboard labels
           #  - issue_comment created on a PR (issue_is_pr non-empty)
           #    containing a "jenkins test ..." or "jenkins retest" phrase
-          regex-filter-expression: "(?is)^((opened|reopened|synchronize):[^:]*:https.*|labeled:ci-approved:https.*|created:::https[^:]*:.*jenkins\\s+(re)?test\\b.*)$"
+          regex-filter-expression: "(?is)^((opened|reopened|synchronize):[^:]*:https.*|labeled:(ci-approved|dashboard):https.*|created:::https[^:]*:.*jenkins\\s+(re)?test\\b.*)$"
           cause: "GitHub $action by $sender for PR $pr_number$issue_number"
