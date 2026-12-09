@@ -355,7 +355,6 @@ def main() -> int:
             sizes_csv = ",".join(str(sz) for sz, _ in nvmes[:3])
             seastore_dev_sig = f"nvme:{sizes_csv}"
             meta.append("seastore_backend=nvme")
-            meta.append(f"seastore_sizes_bytes={sizes_csv}")
         else:
             img_dir = ws / "seastore-imgs"
             img_dir.mkdir(parents=True, exist_ok=True)
