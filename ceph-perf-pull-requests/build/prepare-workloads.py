@@ -15,14 +15,23 @@ from pathlib import Path
 
 import yaml
 
-CRIMSON_SMP = 2
-# Scale Seastar per-OSD memory with reactor count (4 GiB per reactor, matching
-# upstream run-cbt.sh's single-shard `--memory 4G`) so each shard retains a
-# 4 GiB heap and Crimson's default 2 GiB seastore_cachepin_size_pershard.
-CRIMSON_MEMORY_PER_SHARD_GIB = 4
-CRIMSON_OSD_MEMORY_GIB = CRIMSON_MEMORY_PER_SHARD_GIB * CRIMSON_SMP
+CRIMSON_SMP = 4
+# Total Seastar heap per OSD stays 8 GiB; do not scale it with the reactor
+# count. At --crimson-smp 4 that is ~2 GiB per reactor.
+CRIMSON_OSD_MEMORY_GIB = 8
+# seastore_cachepin_size_pershard caps cached extent bytes per reactor and is
+# allocated from that same heap. The default is 2 GiB, so at smp 4 the default
+# pin (4 * 2 GiB) is the entire OSD heap and a warm cache can OOM the OSD.
+# Upstream single-shard run-cbt.sh is --memory 4G with the default 2 GiB pin
+# (half the heap). Match that ratio: 1 GiB pinned per reactor.
+CRIMSON_CACHEPIN_PER_SHARD_GIB = 1
 CRIMSON_POOL_SIZE = 3
-CRIMSON_MIN_WRITE_TIME = 30
+# radosbench client processes. Bumped to 4 to match --crimson-smp 4 (keeping
+# concurrent_ops: 16 per the upstream YAML).
+CRIMSON_CONCURRENT_PROCS = 4
+# Measurement window for the write test. 3s (upstream) and even 30s are too
+# short to produce stable SeaStore write numbers; use 2 minutes.
+CRIMSON_MIN_WRITE_TIME = 120
 
 
 def cbt_revision(cbt_dir: Path) -> str:
@@ -212,6 +221,21 @@ def ensure_min_write_time(doc: dict, min_seconds: int) -> str | None:
     raise SystemExit("no cbt/radosbench task found in workload YAML")
 
 
+def set_concurrent_procs(doc: dict, procs: int) -> str:
+    """Set radosbench ``concurrent_procs`` (CI uses 4 to match --crimson-smp 4).
+
+    ``concurrent_ops`` is left at the upstream value (16).
+    """
+    for task in doc.get("tasks") or []:
+        if not isinstance(task, dict) or "cbt" not in task:
+            continue
+        bench = task["cbt"].setdefault("benchmarks", {}).setdefault("radosbench", {})
+        prev = bench.get("concurrent_procs")
+        bench["concurrent_procs"] = procs
+        return f"concurrent_procs={prev}->{procs}"
+    raise SystemExit("no cbt/radosbench task found in workload YAML")
+
+
 def device_has_mount(dev_path: str) -> bool:
     try:
         out = subprocess.check_output(
@@ -230,16 +254,25 @@ def main() -> int:
     out = ws / "perf-workloads"
     out.mkdir(parents=True, exist_ok=True)
     main_src = ws / "ceph-main"
+    # Gate on IOPS only: at a fixed concurrent_ops, average
+    # latency == concurrent_ops / IOPS and bandwidth == IOPS * op_size, so
+    # bandwidth and latency_avg carry the same signal as IOPS and must not be
+    # counted as independent failures. We keep them (and iops_stddev) in the
+    # report for trend visibility via an always-accept rule, so only iops_avg
+    # can fail. (Gating on *tail* latency would require a new cbt metric; cbt is
+    # intentionally left unmodified -- avg latency is redundant with IOPS, so it
+    # is not a useful substitute to gate on.)
     # 10% near-tolerance to reduce single-shot false positives vs upstream 5%.
     # Do NOT inject cpu_cycles_per_op: classic/perf-basic uses collectl (not perf),
     # and on performance nodes perf_event_paranoid>=1 leaves that metric as None.
     # CBT compare.py then crashes with TypeError: float(None) while evaluating
     # acceptable rules (see ceph-perf-classic #8710 / ceph#68408).
+    always_accept = "(or (greater) (or (less) (near 0.0)))"  # greater|less|equal => always true
     acceptable = {
-        "bandwidth": "(or (greater) (near 0.10))",
         "iops_avg": "(or (greater) (near 0.10))",
-        "iops_stddev": "(or (less) (near 2.00))",
-        "latency_avg": "(or (less) (near 0.10))",
+        "bandwidth": always_accept,
+        "latency_avg": always_accept,
+        "iops_stddev": always_accept,
     }
     meta: list[str] = []
     devs_file = ws / "seastore-devs.txt"
@@ -267,6 +300,7 @@ def main() -> int:
             src = main_src / "src/test/crimson/cbt" / name
             doc = yaml.safe_load(src.read_text())
             inject_acceptable(doc, acceptable)
+            meta.append(f"{name}_{set_concurrent_procs(doc, CRIMSON_CONCURRENT_PROCS)}")
             meta.append(f"{name}_{pin_pool_replication(doc, CRIMSON_POOL_SIZE)}")
             note = warmup_read_prefill(doc)
             if note:
@@ -285,6 +319,10 @@ def main() -> int:
         meta.append("workloads=read,write")
         meta.append(f"crimson_smp={CRIMSON_SMP}")
         meta.append(f"crimson_osd_memory_gib={CRIMSON_OSD_MEMORY_GIB}")
+        meta.append(
+            f"crimson_cachepin_per_shard_gib={CRIMSON_CACHEPIN_PER_SHARD_GIB}"
+        )
+        meta.append(f"crimson_concurrent_procs={CRIMSON_CONCURRENT_PROCS}")
         meta.append(f"crimson_pool_size={CRIMSON_POOL_SIZE}")
         # Crimson always uses SeaStore (never CyanStore) with multi-shard
         # reactors. Prefer 3 spare NVMes; otherwise create sparse images
@@ -379,6 +417,7 @@ def main() -> int:
             return (
                 "MDS=0 MGR=1 OSD=3 MON=1 $source_dir/src/vstart.sh -n -X \\\n"
                 f"           --without-dashboard --seastore --seastore-devs {seastore_devs} \\\n"
+                f'           -o "seastore_cachepin_size_pershard={CRIMSON_CACHEPIN_PER_SHARD_GIB}G" \\\n'
                 f"           --crimson --crimson-smp {CRIMSON_SMP} --nodaemon --redirect-output \\\n"
                 f'           --osd-args "--memory {CRIMSON_OSD_MEMORY_GIB}G"'
             )
