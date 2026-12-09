@@ -198,6 +198,9 @@
       - shell:
           !include-raw-verbatim:
             - ../../build/common.sh
+            - ../../build/format-report-header.sh
+            - ../../build/format-report.py
+            - ../../build/format-report-footer.sh
             - ../../build/compare
 
     publishers:
