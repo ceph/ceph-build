@@ -2,7 +2,8 @@
 //
 // Each job in trigger_jobs receives its repo's pull_request/issue_comment
 // webhook (generic webhook trigger, see the JJB definitions), authorizes the
-// event, starts the worker jobs and posts their commit statuses.  The worker
+// event, starts the worker jobs and posts their commit statuses (or, for the
+// perf jobs, their check runs).  The worker
 // jobs bind no credentials: every GitHub call is made here, on the
 // controller, where no pull request's code runs.
 //
@@ -17,10 +18,19 @@ import groovy.transform.Field
 @Field String approval_label = "ci-approved"
 @Field String trusted_node = "built-in"
 
+// Check runs are posted as the CephaCheck app, from its private key.
+@Field Map check_app = [
+  credential: "cephacheck.2020-04-29.private-key.pem",
+  app_id: "62865",
+  install_id: "8465036",
+]
+
 // Trigger job -> repo and worker jobs.  context is the commit status
 // context.  A worker with a name runs for a comment only when the comment
 // says "jenkins test <name>" or "jenkins test all"; a pull_request event or
-// a manual build runs every worker.
+// a manual build runs every worker.  A worker with check gets a check run
+// of that name instead of a status, with its report artifact as the text;
+// pass names parameters of the trigger job handed on to the worker.
 @Field Map trigger_jobs = [
   "ceph-build-pull-requests-trigger": [
     repo: "ceph/ceph-build",
@@ -37,6 +47,24 @@ import groovy.transform.Field
   "ceph-volume-unit-tests-trigger": [
     repo: "ceph/ceph",
     workers: [[job: "ceph-volume-unit-tests", context: "ceph-volume unit tests"]],
+  ],
+  "ceph-perf-classic-trigger": [
+    repo: "ceph/ceph",
+    workers: [[
+      job: "ceph-perf-classic",
+      check: "perf-test-classic",
+      report: "report.md",
+      pass: ["CEPH_PERF_EXTRA_CMAKE_ARGS"],
+    ]],
+  ],
+  "ceph-perf-crimson-trigger": [
+    repo: "ceph/ceph",
+    workers: [[
+      job: "ceph-perf-crimson",
+      check: "perf-test-crimson",
+      report: "report.md",
+      pass: ["CEPH_PERF_EXTRA_CMAKE_ARGS"],
+    ]],
   ],
   "cephadm-ansible-prs-trigger": [
     repo: "ceph/cephadm-ansible",
@@ -105,11 +133,138 @@ def gh(String method, String path, Map body = null) {
       [ -z "$GH_BODY_FILE" ] || rm -f "$GH_BODY_FILE"
     ''').trim()
   }
+  return splitResponse(out)
+}
+
+// curl -w '\n%{http_code}' output -> [code, text]
+def splitResponse(String out) {
   int cut = out.lastIndexOf("\n")
   return [
     code: cut < 0 ? out : out.substring(cut + 1),
     text: cut < 0 ? "" : out.substring(0, cut),
   ]
+}
+
+// One check-runs request as the CephaCheck app.  The installation token is
+// minted and used inside one shell step, so it never reaches Groovy.
+def checkApi(String method, String path, Map body) {
+  def out = ""
+  node(trusted_node) {
+    writeFile(file: "check-body.json", text: groovy.json.JsonOutput.toJson(body))
+    withCredentials([file(credentialsId: check_app.credential, variable: "CHECK_PKEY")]) {
+      withEnv([
+        "GH_METHOD=${method}",
+        "GH_API=${github_api}",
+        "GH_URL=${github_api}/repos/${repo}/${path}",
+        "CHECK_APP_ID=${check_app.app_id}",
+        "CHECK_INSTALL_ID=${check_app.install_id}",
+      ]) {
+        out = sh(returnStdout: true, script: '''#!/bin/bash
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          claims=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 300)) "$CHECK_APP_ID" | b64url)
+          signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$CHECK_PKEY" -binary | b64url)
+          token=$(curl -s -m 60 -X POST -H "Authorization: Bearer $header.$claims.$signature" -H "Accept: application/vnd.github+json" "$GH_API/app/installations/$CHECK_INSTALL_ID/access_tokens" | tr -d '\\n' | sed -n 's/.*"token": *"\\([^"]*\\)".*/\\1/p')
+          curl -s -m 60 -w '\\n%{http_code}' -X "$GH_METHOD" -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" -d @check-body.json "$GH_URL" || true
+          rm -f check-body.json
+        ''').trim()
+      }
+    }
+  }
+  return splitResponse(out)
+}
+
+// The worker's report artifact, or "" if it archived none.  The archiver
+// runs after the result is set, so give it a few minutes.
+def fetchReport(Map w, def run) {
+  def text = ""
+  for (int i = 0; i < 10 && !text; i++) {
+    node(trusted_node) {
+      copyArtifacts(
+        projectName: w.job,
+        selector: specific("${run.number}"),
+        filter: w.report,
+        optional: true,
+      )
+      if (fileExists(w.report)) {
+        text = readFile(w.report)
+      }
+      deleteDir()
+    }
+    if (!text) {
+      sleep(time: 30, unit: "SECONDS")
+    }
+  }
+  return text
+}
+
+def startCheck(Map w, def run) {
+  def name = "${params.STATUS_PREFIX ?: ''}${w.check}".toString()
+  def r = checkApi("POST", "check-runs", [
+    name: name,
+    head_sha: head_sha,
+    status: "in_progress",
+    details_url: run.absoluteUrl,
+    external_id: "${run.number}".toString(),
+    output: [title: name, summary: "running", text: "please hold tight..."],
+  ])
+  if (r.code != "201") {
+    unstable("could not create check run '${name}' (HTTP ${r.code ?: 'no response'})")
+    return ""
+  }
+  return "${readJSON(text: r.text).id}".toString()
+}
+
+def finishCheck(Map w, def run, String check_id) {
+  def name = "${params.STATUS_PREFIX ?: ''}${w.check}".toString()
+  def conclusion = run.result == "SUCCESS" ? "success" : "failure"
+  def report = fetchReport(w, run)
+  if (report.length() > 65000) {
+    report = report.substring(0, 65000) + "\n\n(truncated; see the build's artifacts)"
+  }
+  def body = [
+    name: name,
+    status: "completed",
+    conclusion: conclusion,
+    details_url: run.absoluteUrl,
+    external_id: "${run.number}".toString(),
+    output: [
+      title: "completed",
+      summary: conclusion,
+      text: report ?: "The build produced no report; see the Jenkins console.",
+    ],
+  ]
+  def r
+  if (check_id) {
+    r = checkApi("PATCH", "check-runs/${check_id}", body)
+  } else {
+    body.head_sha = head_sha
+    r = checkApi("POST", "check-runs", body)
+  }
+  if (r.code != "200" && r.code != "201") {
+    unstable("could not complete check run '${name}' (HTTP ${r.code ?: 'no response'})")
+  }
+}
+
+def reportConflict(Map w) {
+  def message = "PR has merge conflicts; resolve and push to run CI"
+  if (!w.check) {
+    postStatus(w, "error", message, env.BUILD_URL)
+    return
+  }
+  def name = "${params.STATUS_PREFIX ?: ''}${w.check}".toString()
+  def r = checkApi("POST", "check-runs", [
+    name: name,
+    head_sha: head_sha,
+    status: "completed",
+    conclusion: "failure",
+    details_url: env.BUILD_URL,
+    output: [title: "not run", summary: message],
+  ])
+  if (r.code != "201") {
+    unstable("could not create check run '${name}' (HTTP ${r.code ?: 'no response'})")
+  }
 }
 
 // Anything but a 200 is an error, so an API failure is never read as an
@@ -193,7 +348,7 @@ def evaluateEvent() {
     if (data.mergeable == false) {
       echo "PR ${repo}#${pr} has merge conflicts; not building"
       for (w in workers) {
-        postStatus(w, "error", "PR has merge conflicts; resolve and push to run CI", env.BUILD_URL)
+        reportConflict(w)
       }
       return
     }
@@ -208,29 +363,37 @@ def evaluateEvent() {
 // Start one worker, then report it the way its own EXIT trap used to:
 // pending once it is running, success or failure when its build steps end.
 def runWorker(Map w) {
-  def run = build(
-    job: w.job,
-    wait: false,
-    waitForStart: true,
-    parameters: [
-      string(name: "ghprbPullId", value: pr),
-      string(name: "ghprbActualCommit", value: head_sha),
-      string(name: "ghprbSourceBranch", value: source_branch),
-      string(name: "ghprbTargetBranch", value: target_branch),
-      string(name: "ghprbPullTitle", value: pull_title),
-      string(name: "ghprbPullLink", value: pull_link),
-    ]
-  )
+  def worker_params = [
+    string(name: "ghprbPullId", value: pr),
+    string(name: "ghprbActualCommit", value: head_sha),
+    string(name: "ghprbSourceBranch", value: source_branch),
+    string(name: "ghprbTargetBranch", value: target_branch),
+    string(name: "ghprbPullTitle", value: pull_title),
+    string(name: "ghprbPullLink", value: pull_link),
+  ]
+  for (int i = 0; i < (w.pass ?: []).size(); i++) {
+    worker_params << string(name: w.pass[i], value: params[w.pass[i]] ?: "")
+  }
+  def run = build(job: w.job, wait: false, waitForStart: true, parameters: worker_params)
   def url = run.absoluteUrl
   currentBuild.description += " <a href=\"${url}\">${w.job} #${run.number}</a>"
-  onTrustedNode {
-    postStatus(w, "pending", "${w.context} running", url)
+  def check_id = ""
+  if (w.check) {
+    check_id = startCheck(w, run)
+  } else {
+    onTrustedNode {
+      postStatus(w, "pending", "${w.context} running", url)
+    }
   }
   waitUntil(initialRecurrencePeriod: 15000, quiet: true) {
     run.result != null
   }
   def result = run.result
   echo "${w.job} #${run.number}: ${result}"
+  if (w.check) {
+    finishCheck(w, run, check_id)
+    return
+  }
   onTrustedNode {
     if (result == "SUCCESS") {
       postStatus(w, "success", "${w.context} succeeded", url)
