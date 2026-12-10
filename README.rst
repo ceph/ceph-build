@@ -145,6 +145,12 @@ commit status named by ``PR_STATUS_CONTEXT`` for the whole build.  Set
 ``STATUS_PREFIX`` (e.g. ``test/``) when running a copy of the job against a
 real PR so the real status context is left alone.
 
+A build that runs the pull request's own code should not hold the GitHub
+token.  Such jobs sit behind a ``-trigger`` job from ``pr-job-trigger/``: the
+trigger receives the webhook, authorizes it, starts the job and posts its
+status from the controller, and the job itself binds no credentials and
+uses ``scripts/github_pr_worker.sh`` as its preamble instead.
+
 "Document" Jobs
 ---------------
 Some jobs don't actually run code; they simply build a project's documentation
