@@ -35,6 +35,9 @@ import groovy.transform.Field
 // credential): bucket-wide 21-day expiry lifecycle rule and a 20T user quota
 // live server-side, and bucket usage == pipeline usage.
 @Field String cache_bucket = "ceph-pr-builds"
+@Field String cache_credential = "doli-lrc-pr-builds"
+// Read-only key for the same bucket: lookups and downloads.
+@Field String cache_read_credential = "doli-lrc-pr-builds-ro"
 
 // CHECKS tokens -> GitHub status contexts.  Keep in sync with the trigger.
 @Field Map contexts = [
@@ -168,18 +171,60 @@ def withGithubCreds(Closure body) {
   }
 }
 
+// Cache keys, under the names awscli reads.  Bound around the steps that
+// talk to S3 and nothing else: a step that runs the PR's code (bwc runs the
+// PR's own build-with-container.py on the host) must never be inside this.
+// Only the uploads get the read-write key (cache_credential); a builder
+// that only restores a tree never sees it.
+def withCacheCreds(String credential, Closure body) {
+  withCredentials([usernamePassword(
+    credentialsId: credential,
+    usernameVariable: "AWS_ACCESS_KEY_ID",
+    passwordVariable: "AWS_SECRET_ACCESS_KEY",
+  )]) {
+    body()
+  }
+}
+
+// Until the read-only key exists in Jenkins, read with the read-write one.
+def pickCacheReadCredential() {
+  try {
+    withCacheCreds(cache_read_credential) {
+      echo "cache reads use ${cache_read_credential}"
+    }
+  } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+    throw e
+  } catch (Exception e) {
+    echo "WARNING: ${cache_read_credential} is not usable (${e.message}); cache reads use ${cache_credential}"
+    cache_read_credential = cache_credential
+  }
+}
+
+// The GitHub token is only bound on the controller, which runs no PR code:
+// builders keep whatever an earlier PR's build left on them.  A status POST
+// from a leg takes an executor there for the request.
+def onController(Closure body) {
+  if ((env.NODE_LABELS ?: "").tokenize(" ").contains("built-in")) {
+    body()
+  } else {
+    node("built-in") {
+      body()
+    }
+  }
+}
+
 def postStatus(String key, String state, String description) {
   // Nothing to post against until prepare has resolved the head sha (e.g. a
   // build aborted while still in prepare).
   if (!env.HEAD_SHA) {
     return
   }
-  writeFile(file: "status.json", text: groovy.json.JsonOutput.toJson([
+  def status_json = groovy.json.JsonOutput.toJson([
     state: state,
     context: "${params.STATUS_PREFIX}${contexts[key]}",
     description: description,
     target_url: env.BUILD_URL,
-  ]))
+  ])
   // Best-effort: a status POST must never change a leg's outcome.  During
   // the 2026-09-09 GitHub API brownout a throwing sh step here turned dozens
   // of green legs red (build 985's 78-minute arm64 make check passed, then
@@ -187,15 +232,18 @@ def postStatus(String key, String state, String description) {
   // retries, log it and move on; the context stays unfinalized so the
   // post{} sweep gets another shot at it.
   def rc
-  withGithubCreds {
-    rc = sh(
-      label: "GitHub status: ${contexts[key]} -> ${state}",
-      returnStatus: true,
-      script: gh_curl + "gh_curl -X POST " +
-              "-u \$GITHUB_CREDS_USR:\$GITHUB_CREDS_PSW " +
-              "-H 'Accept: application/vnd.github+json' -d @status.json " +
-              "'${github_api}/repos/${github_repo}/statuses/${env.HEAD_SHA}' > /dev/null"
-    )
+  onController {
+    writeFile(file: "status.json", text: status_json)
+    withGithubCreds {
+      rc = sh(
+        label: "GitHub status: ${contexts[key]} -> ${state}",
+        returnStatus: true,
+        script: gh_curl + "gh_curl -X POST " +
+                "-u \$GITHUB_CREDS_USR:\$GITHUB_CREDS_PSW " +
+                "-H 'Accept: application/vnd.github+json' -d @status.json " +
+                "'${github_api}/repos/${github_repo}/statuses/${env.HEAD_SHA}' > /dev/null"
+      )
+    }
   }
   if (rc != 0) {
     echo "WARNING: could not post GitHub status ${contexts[key]} -> ${state} (exit ${rc})"
@@ -258,9 +306,8 @@ def finalizePendingStatuses(String state, String description) {
   if (!pending) {
     return
   }
-  node("built-in") {
-    pending.each { postStatus(it, state, description) }
-  }
+  // postStatus takes its own node
+  pending.each { postStatus(it, state, description) }
 }
 
 // Abort older still-running builds of the same PR that this build makes
@@ -369,6 +416,7 @@ def checkoutCephPr() {
 def doPrepare() {
   logNode()
   abortOlderBuilds()
+  pickCacheReadCredential()
   // GitHub computes mergeability lazily; fetching the PR triggers the
   // computation, and .mergeable stays null until it finishes.  Retry a
   // couple of times so the conflict check below sees a real answer.
@@ -547,22 +595,23 @@ def doSubmodulesCheck() {
 }
 
 // Shell preamble shared by the build/test legs: ceph-build helpers plus the
-// S3 cache functions, with the cache key for this PR+sha+arch.  Docker Hub
-// creds are exported here (not just in the build stage) because any leg may
-// have to build the bwc builder container image on a node that has never
-// seen this PR's image, and the base image pull must not go anonymous.
+// S3 cache functions, with the cache key for this PR+sha+arch.  It carries
+// no credentials: most steps that use it run the PR's code.  The S3 steps
+// are wrapped in withCacheCreds, and there is no Docker Hub login at all --
+// any leg may have to build the bwc builder container image on a node that
+// has never seen this PR's image, and docker_mirror_setup sends that base
+// image pull through the lab's proxy cache so it doesn't go to Docker Hub
+// anonymously.
 def bwcPreamble(String arch) {
   return """#!/bin/bash -ex
     source ./ceph-build/scripts/build_utils.sh
     source ./ceph-build/scripts/bwc.sh
+    source ./ceph-build/scripts/docker_mirror.sh
     source ./ceph-build/ceph-pr-pipeline/build/s3_cache.sh
     export CACHE_ENDPOINTS="${cache_endpoints}"
     export CACHE_BUCKET="${cache_bucket}"
     export CACHE_KEY="pr-builds/${params.ghprbPullId}/${env.HEAD_SHA}-${env.BASE_SHA}.${arch}.tar.zst"
-    export AWS_ACCESS_KEY_ID="\$CACHE_BUCKET_CREDS_USR"
-    export AWS_SECRET_ACCESS_KEY="\$CACHE_BUCKET_CREDS_PSW"
-    export DOCKER_HUB_USERNAME="\$DOCKER_HUB_CREDS_USR"
-    export DOCKER_HUB_PASSWORD="\$DOCKER_HUB_CREDS_PSW"
+    docker_mirror_setup
     export GIT_BRANCH="origin/pr/${params.ghprbPullId}/merge"
     # Build trees move between builders here, so a build image that came
     # out without /opt/ceph boost (shaman/chacra flake) must fail to build
@@ -610,10 +659,12 @@ def doBuild() {
   if (params.FORCE_BUILD) {
     echo "FORCE_BUILD=true: building even if a cached build exists"
   } else {
-    build_cached = sh(
-      script: bwcPreamble("x86_64") + "s3_setup\ns3_cache_exists",
-      returnStatus: true,
-    ) == 0
+    withCacheCreds(cache_read_credential) {
+      build_cached = sh(
+        script: bwcPreamble("x86_64") + "s3_setup\ns3_cache_exists",
+        returnStatus: true,
+      ) == 0
+    }
   }
   if (build_cached) {
     echo "Reusing the cached build for ${env.HEAD_SHA} (FORCE_BUILD=true to rebuild)"
@@ -625,7 +676,6 @@ def doBuild() {
     script: bwcPreamble("x86_64") + """
       cd ceph
       ${writeBwcEnvFile()}
-      bwc_login
       bwc_populate_npm_cache
       bwc 4 -e buildtests
       npm_cache_info
@@ -634,14 +684,16 @@ def doBuild() {
   // The image goes up with the tree: the test legs must run in the image
   // this tree was compiled in, not in whatever copy of it their builder has
   // (see s3_image_put in s3_cache.sh).
-  sh(
-    label: "upload build tree and image to cache",
-    script: bwcPreamble("x86_64") + """
-      s3_setup
-      s3_cache_put ceph
-      s3_image_put "\$(bwc_image_name)"
-    """
-  )
+  withCacheCreds(cache_credential) {
+    sh(
+      label: "upload build tree and image to cache",
+      script: bwcPreamble("x86_64") + """
+        s3_setup
+        s3_cache_put ceph
+        s3_image_put "\$(bwc_image_name)"
+      """
+    )
+  }
 }
 
 def restoreBuildTree() {
@@ -652,19 +704,21 @@ def restoreBuildTree() {
   // object; only then let bwc fall back to this builder's own image.  Any
   // other failure to load the image fails the leg rather than silently
   // running the tree in a possibly different image.
-  sh(
-    label: "download build tree and image from cache",
-    script: bwcPreamble("x86_64") + """
-      rm -rf ceph
-      s3_setup
-      s3_cache_get ceph
-      if head=\$(s3_image_exists 2>&1); then
-        s3_image_get
-      else
-        echo "no cached image for this build (cached before images were kept?); bwc will use or build this builder's own: \$head"
-      fi
-    """
-  )
+  withCacheCreds(cache_read_credential) {
+    sh(
+      label: "download build tree and image from cache",
+      script: bwcPreamble("x86_64") + """
+        rm -rf ceph
+        s3_setup
+        s3_cache_get ceph
+        if head=\$(s3_image_exists 2>&1); then
+          s3_image_get
+        else
+          echo "no cached image for this build (cached before images were kept?); bwc will use or build this builder's own: \$head"
+        fi
+      """
+    )
+  }
 }
 
 // Incremental "build tests" (a near-no-op on a restored or just-built tree)
@@ -673,7 +727,6 @@ def makeCheckTestsShell(String arch) {
   return bwcPreamble(arch) + """
     cd ceph
     ${writeBwcEnvFile()}
-    bwc_login
     bwc 4 -e tests
     sleep 5
     ps -ef | grep -v jnlp | grep ceph || true
@@ -708,21 +761,25 @@ def doMakeCheckArm64() {
     if (params.FORCE_BUILD) {
       echo "FORCE_BUILD=true: building even if a cached build exists"
     } else {
-      cached = sh(
-        script: bwcPreamble("arm64") + "s3_setup\ns3_cache_exists",
-        returnStatus: true,
-      ) == 0
+      withCacheCreds(cache_read_credential) {
+        cached = sh(
+          script: bwcPreamble("arm64") + "s3_setup\ns3_cache_exists",
+          returnStatus: true,
+        ) == 0
+      }
     }
     if (cached) {
       postStatus("make-check-arm64", "pending", "restoring the cached arm64 build")
-      sh(
-        label: "download build tree from cache",
-        script: bwcPreamble("arm64") + """
-          rm -rf ceph
-          s3_setup
-          s3_cache_get ceph
-        """
-      )
+      withCacheCreds(cache_read_credential) {
+        sh(
+          label: "download build tree from cache",
+          script: bwcPreamble("arm64") + """
+            rm -rf ceph
+            s3_setup
+            s3_cache_get ceph
+          """
+        )
+      }
     } else {
       postStatus("make-check-arm64", "pending", "building ceph (arm64)")
       checkoutCephPr()
@@ -731,7 +788,6 @@ def doMakeCheckArm64() {
         script: bwcPreamble("arm64") + """
           cd ceph
           ${writeBwcEnvFile()}
-          bwc_login
           bwc_populate_npm_cache
           bwc 4 -e buildtests
           npm_cache_info
@@ -741,14 +797,18 @@ def doMakeCheckArm64() {
       // cached build for "jenkins test make check arm64" to reuse.  Best
       // effort: unlike the x86_64 leg, the tests run on this same node,
       // so a cache outage shouldn't throw away the build we just did.
-      if (sh(
-        label: "upload build tree to cache (best effort)",
-        script: bwcPreamble("arm64") + """
-          s3_setup
-          s3_cache_put ceph
-        """,
-        returnStatus: true,
-      ) != 0) {
+      def upload_rc
+      withCacheCreds(cache_credential) {
+        upload_rc = sh(
+          label: "upload build tree to cache (best effort)",
+          script: bwcPreamble("arm64") + """
+            s3_setup
+            s3_cache_put ceph
+          """,
+          returnStatus: true,
+        )
+      }
+      if (upload_rc != 0) {
         echo "Cache upload failed; continuing (a re-run will rebuild)"
       }
     }
@@ -843,8 +903,8 @@ def doWindowsTests() {
     sh(
       label: "cross-compile ceph for windows (container)",
       script: """#!/bin/bash -ex
-        export DOCKER_HUB_USERNAME="\$DOCKER_HUB_CREDS_USR"
-        export DOCKER_HUB_PASSWORD="\$DOCKER_HUB_CREDS_PSW"
+        source ./ceph-build/scripts/docker_mirror.sh
+        docker_mirror_setup
         bash ./ceph-build/scripts/ceph-windows/win32_build_container
         # The cross-build outputs are all in ceph.zip; drop the build tree
         # so setup_ceph_vstart's rsync doesn't ship it to the cluster VM
@@ -857,11 +917,11 @@ def doWindowsTests() {
     // client itself.
     postStatus("windows", "pending", "running windows tests")
     sh """#!/bin/bash -ex
-      export DOCKER_HUB_USERNAME="\$DOCKER_HUB_CREDS_USR"
-      export DOCKER_HUB_PASSWORD="\$DOCKER_HUB_CREDS_PSW"
       export GIT_BRANCH="origin/pr/${params.ghprbPullId}/merge"
       source ./ceph-build/scripts/build_utils.sh
       source ./ceph-build/scripts/bwc.sh
+      source ./ceph-build/scripts/docker_mirror.sh
+      docker_mirror_setup
       source ./ceph-build/scripts/ceph-windows/setup_libvirt
       source ./ceph-build/scripts/ceph-windows/setup_libvirt_windows_vm
       source ./ceph-build/scripts/ceph-windows/setup_ceph_vstart_container
@@ -913,17 +973,13 @@ pipeline {
     ghprbPullId = "${params.ghprbPullId}"
     ghprbGhRepository = "ceph/ceph"
     DISTRO_BASE = "${params.DISTRO_BASE}"
-    // GitHub credentials are bound per call, see withGithubCreds.
-    // Pipeline-level so the scripted-parallel test legs (which can't use a
-    // stage environment{} block) get these too: any leg may need the S3
-    // cache, and any leg may have to (re)build the bwc container image,
-    // which pulls the base image from Docker Hub.
-    CACHE_BUCKET_CREDS = credentials("doli-lrc-pr-builds")
-    DOCKER_HUB_CREDS = credentials("dgalloway-docker-hub")
+    // No credentials here: the legs run the PR's code.  Each one is bound
+    // around the steps that need it, see withGithubCreds and
+    // withCacheCreds.
   }
   stages {
-    // Seconds of curl with the GitHub token, and it posts the early pending
-    // statuses: run on the controller.
+    // prepare and the two API-only checks hold the GitHub token for their
+    // whole run, so they run on the controller (see onController).
     stage("prepare") {
       agent { label "built-in" }
       steps {
@@ -934,14 +990,14 @@ pipeline {
       parallel {
         stage("Signed-off-by") {
           when { beforeAgent true; expression { run_signed } }
-          agent { label "small" }
+          agent { label "built-in" }
           steps {
             script { doSignedCheck() }
           }
         }
         stage("Unmodified Submodules") {
           when { beforeAgent true; expression { run_submodules } }
-          agent { label "small" }
+          agent { label "built-in" }
           steps {
             script { doSubmodulesCheck() }
           }
