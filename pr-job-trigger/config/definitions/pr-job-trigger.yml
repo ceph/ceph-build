@@ -266,3 +266,95 @@
           regex-filter-text: $repo:$action:$issue_is_pr:$comment_body
           regex-filter-expression: "(?is)^ceph/cephadm-ansible:((opened|reopened|synchronize):.*|created:https.*jenkins\\s+test\\s+(flake8|mypy|unittests|el9-functional|el10-functional|all)\\b.*)$"
           cause: "GitHub $action by $sender for PR $ghprbPullId$pr_number"
+
+- job:
+    name: ceph-perf-classic-trigger
+    defaults: pr-job-trigger
+    display-name: 'ceph: classic perf test trigger'
+    description: |
+      Fired by the ceph/ceph webhook that feeds ceph-pr-pipeline-trigger when
+      someone comments "jenkins test classic perf" on a PR.  Runs ceph-perf-classic
+      and posts the perf-test-classic GitHub check with the job's report.md.
+      Can also be run manually by setting ghprbPullId.
+    parameters:
+      - string:
+          name: ghprbPullId
+          description: "the GitHub pull id, for a manual build; set by the webhook for comments"
+      - string:
+          name: STATUS_PREFIX
+          default: ''
+          description: "Prefix for the GitHub check name (e.g. 'test/' while testing, so the real check isn't touched)"
+      - string:
+          name: CEPH_PERF_EXTRA_CMAKE_ARGS
+          default: ''
+          description: 'Extra CMake arguments, passed on to ceph-perf-classic.'
+    triggers:
+      - generic-webhook-trigger:
+          token: ceph-perf-classic
+          token-credential-id: pr-check-trigger-token
+          print-contrib-var: true
+          post-content-params:
+            - type: JSONPath
+              key: action
+              value: $.action
+            - type: JSONPath
+              key: ghprbPullId
+              value: $.issue.number
+            - type: JSONPath
+              key: issue_is_pr
+              value: $.issue.pull_request.url
+            - type: JSONPath
+              key: comment_body
+              value: $.comment.body
+            - type: JSONPath
+              key: comment_author
+              value: $.comment.user.login
+          regex-filter-text: $action:$issue_is_pr:$comment_body
+          regex-filter-expression: "(?is)^created:https[^:]*:.*jenkins\\s+test\\s+classic\\s+perf\\b.*$"
+          cause: "GitHub comment by $comment_author on PR $ghprbPullId"
+
+- job:
+    name: ceph-perf-crimson-trigger
+    defaults: pr-job-trigger
+    display-name: 'ceph: crimson perf test trigger'
+    description: |
+      Fired by the ceph/ceph webhook that feeds ceph-pr-pipeline-trigger when
+      someone comments "jenkins test crimson perf" on a PR.  Runs ceph-perf-crimson
+      and posts the perf-test-crimson GitHub check with the job's report.md.
+      Can also be run manually by setting ghprbPullId.
+    parameters:
+      - string:
+          name: ghprbPullId
+          description: "the GitHub pull id, for a manual build; set by the webhook for comments"
+      - string:
+          name: STATUS_PREFIX
+          default: ''
+          description: "Prefix for the GitHub check name (e.g. 'test/' while testing, so the real check isn't touched)"
+      - string:
+          name: CEPH_PERF_EXTRA_CMAKE_ARGS
+          default: ''
+          description: 'Extra CMake arguments, passed on to ceph-perf-crimson.'
+    triggers:
+      - generic-webhook-trigger:
+          token: ceph-perf-crimson
+          token-credential-id: pr-check-trigger-token
+          print-contrib-var: true
+          post-content-params:
+            - type: JSONPath
+              key: action
+              value: $.action
+            - type: JSONPath
+              key: ghprbPullId
+              value: $.issue.number
+            - type: JSONPath
+              key: issue_is_pr
+              value: $.issue.pull_request.url
+            - type: JSONPath
+              key: comment_body
+              value: $.comment.body
+            - type: JSONPath
+              key: comment_author
+              value: $.comment.user.login
+          regex-filter-text: $action:$issue_is_pr:$comment_body
+          regex-filter-expression: "(?is)^created:https[^:]*:.*jenkins\\s+test\\s+crimson\\s+perf\\b.*$"
+          cause: "GitHub comment by $comment_author on PR $ghprbPullId"
