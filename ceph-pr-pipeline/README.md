@@ -184,7 +184,10 @@ bound for a whole stage:
   would need presigned multipart uploads minted on the controller.
 - Docker Hub: no login.  `scripts/docker_mirror.sh` points podman at the
   `mirror-docker` proxy cache on quay-int for `docker.io` images.
-- `ceph_win_ci_private_key`: bound for the whole Windows leg.
+- `ceph_win_ci_private_key`: only while the Windows client VM is started,
+  before the PR's code runs on that node.  `setup_build_ssh_key` then
+  authorizes a key generated for the build on the VM, and the rest of the
+  leg uses that.
 
 ## Rollout
 

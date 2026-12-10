@@ -893,11 +893,26 @@ def doWindowsTests() {
   checkoutCephBuild()
   checkoutCephPr()
   withStatus("windows", "ceph windows tests") {
+    // The Windows client VM comes first, before anything from the PR runs
+    // on this node: starting it is the one step that needs the CI key its
+    // image trusts.  setup_build_ssh_key then authorizes a key made for
+    // this build on the VM, and every later step uses that one.
+    withCredentials([file(credentialsId: "ceph_win_ci_private_key",
+                          variable: "CEPH_WIN_CI_KEY")]) {
+      sh(
+        label: "start the windows client VM",
+        script: """#!/bin/bash -ex
+          source ./ceph-build/scripts/build_utils.sh
+          source ./ceph-build/scripts/ceph-windows/setup_libvirt
+          source ./ceph-build/scripts/ceph-windows/setup_libvirt_windows_vm
+          source ./ceph-build/scripts/ceph-windows/setup_build_ssh_key
+        """
+      )
+    }
     // The cross-compile runs in a podman container on this host (with the
     // mingw deps and ccache persisted between builds), replacing the
     // throwaway build VM the old ceph-windows-pull-requests job provisioned
-    // on every run.  Only the vstart cluster host and the Windows client
-    // remain libvirt VMs.
+    // on every run.  Only the Windows client remains a libvirt VM.
     postStatus("windows", "pending", "cross-compiling ceph for windows")
     sh "./ceph-build/scripts/setup_container_runtime.sh"
     sh(
@@ -913,8 +928,9 @@ def doWindowsTests() {
       """
     )
     // The vstart cluster builds and runs in a bwc container too (Release,
-    // same configuration the VM used), so the only VM left is the Windows
-    // client itself.
+    // same configuration the VM used).  windows-vm.env is what the VM step
+    // above left for this one: the VM's address and this build's ssh key.
+    // setup_libvirt must not be sourced again, it deletes every VM.
     postStatus("windows", "pending", "running windows tests")
     sh """#!/bin/bash -ex
       export GIT_BRANCH="origin/pr/${params.ghprbPullId}/merge"
@@ -922,8 +938,7 @@ def doWindowsTests() {
       source ./ceph-build/scripts/bwc.sh
       source ./ceph-build/scripts/docker_mirror.sh
       docker_mirror_setup
-      source ./ceph-build/scripts/ceph-windows/setup_libvirt
-      source ./ceph-build/scripts/ceph-windows/setup_libvirt_windows_vm
+      source "\$WORKSPACE/libvirt/windows-vm.env"
       source ./ceph-build/scripts/ceph-windows/setup_ceph_vstart_container
       source ./ceph-build/scripts/ceph-windows/run_tests
     """
@@ -974,8 +989,8 @@ pipeline {
     ghprbGhRepository = "ceph/ceph"
     DISTRO_BASE = "${params.DISTRO_BASE}"
     // No credentials here: the legs run the PR's code.  Each one is bound
-    // around the steps that need it, see withGithubCreds and
-    // withCacheCreds.
+    // around the steps that need it, see withGithubCreds,
+    // withCacheCreds and doWindowsTests.
   }
   stages {
     // prepare and the two API-only checks hold the GitHub token for their
@@ -1029,9 +1044,6 @@ pipeline {
           // which setup_container_runtime.sh can't provide on jammy (it falls
           // back to docker there).
           agent { label "x86_64 && installed-os-noble && libvirt" }
-          environment {
-            CEPH_WIN_CI_KEY = credentials("ceph_win_ci_private_key")
-          }
           steps {
             script { doWindowsTests() }
           }
