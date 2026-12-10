@@ -3,13 +3,16 @@
 // webhook trigger, see the JJB definition) and decides whether/what to run.
 //
 // Policy implemented here:
-//   - PR authors who are members of the "ceph" GitHub org get CI automatically.
+//   - PR authors with write or admin permission on ceph/ceph get CI
+//     automatically.
 //   - Anyone else needs the "ci-approved" label on the PR.  Pushing new
 //     commits (including force-pushes) removes the label, cancels any running
 //     builds for the PR, and resets the status checks to pending until a Ceph
 //     developer re-adds the label.
-//   - "jenkins test <check>" comments re-run individual checks (org members
-//     always; others only while the PR carries the ci-approved label).
+//   - "jenkins test <check>" comments re-run individual checks (commenters
+//     with write permission always; others only while the PR carries the
+//     ci-approved label).
+//   - Permission checks fail closed: if GitHub can't be asked, nothing runs.
 //   - A newly triggered run aborts still-running runs it supersedes: same
 //     PR on an older head, or a same-head run whose checks the new run
 //     fully covers.  A same-head run doing anything the new run won't redo
@@ -19,7 +22,6 @@ import groovy.transform.Field
 
 @Field String pipeline_job = "ceph-pr-pipeline"
 @Field String github_repo = "ceph/ceph"
-@Field String github_org = "ceph"
 @Field String approval_label = "ci-approved"
 @Field String github_api = "https://api.github.com"
 
@@ -52,6 +54,13 @@ import groovy.transform.Field
 @Field String skip_reason = ""
 @Field boolean authorized = false
 @Field String event_desc = ""
+
+// GitHub API calls that gate authorization are tried this many times,
+// this many seconds apart, before giving up (and denying).
+@Field int api_attempts = 3
+@Field int api_retry_wait = 5
+// Users whose permission lookup failed, as opposed to came back "no".
+@Field List lookup_failed = []
 
 // Map comment phrases to CHECKS tokens.  Returns null when nothing matches
 // (bare "jenkins test" runs nothing -- name the check you want).
@@ -125,57 +134,98 @@ def ghApi(String path) {
   return readJSON(text: text)
 }
 
-def isOrgMember(String user) {
-  // 204 = member.  Needs the app's "Members" organization permission
-  // (read); without it every lookup is a 404 and nobody is a member.
-  def code = sh(
-    script: "curl -s -o /dev/null -w '%{http_code}' " +
-            "-u \$GITHUB_STATUS_CREDS_USR:\$GITHUB_STATUS_CREDS_PSW " +
-            "'${github_api}/orgs/${github_org}/members/${user}'",
-    returnStdout: true,
-  ).trim()
-  return code == "204"
-}
-
 // Same criterion as ceph.git's .github/workflows/author-ci-perms.yml:
 // write or admin permission on ceph/ceph.  Org membership alone is NOT
 // enough there (read-only members get the needs-ci-approval label and the
 // "CI will not run" comment), so it can't be enough here either or the two
 // systems would disagree about whose CI runs.
+//
+// Fails closed: only a 200 carrying a permission can return true.  Anything
+// else is retried, then denied and recorded in lookup_failed so the denial
+// can be told apart from a real "no".
 def hasCiPermission(String user) {
-  def out = sh(
-    script: "curl -s -u \$GITHUB_STATUS_CREDS_USR:\$GITHUB_STATUS_CREDS_PSW " +
-            "-H 'Accept: application/vnd.github+json' " +
-            "'${github_api}/repos/${github_repo}/collaborators/${user}/permission'",
-    returnStdout: true,
-  )
-  def permission = ""
-  try {
-    permission = readJSON(text: out).permission ?: ""
-  } catch (Exception e) {
-    echo "Could not parse permission response for ${user}"
+  // The login comes from the webhook payload and goes into a shell command
+  // and a URL.  This also turns away "name[bot]" accounts, which are never
+  // collaborators.
+  if (!(user ==~ /[A-Za-z0-9_-]+/)) {
+    echo "Permission denied for '${user}': not a user login, no lookup done"
+    return false
   }
-  if (permission) {
-    return permission in ["admin", "write"]
+  def why = ""
+  for (int attempt = 1; attempt <= api_attempts; attempt++) {
+    if (attempt > 1) {
+      sleep(time: api_retry_wait, unit: "SECONDS")
+    }
+    why = ""
+    def code = sh(
+      script: "rm -f permission.json; " +
+              "curl -s --max-time 20 -o permission.json -w '%{http_code}' " +
+              "-u \$GITHUB_STATUS_CREDS_USR:\$GITHUB_STATUS_CREDS_PSW " +
+              "-H 'Accept: application/vnd.github+json' " +
+              "'${github_api}/repos/${github_repo}/collaborators/${user}/permission' " +
+              "|| true",
+      returnStdout: true,
+    ).trim()
+    if (code != "200") {
+      // 000 = curl got no HTTP response at all
+      why = "HTTP ${code}"
+    } else {
+      def permission = null
+      try {
+        permission = readJSON(file: "permission.json").permission
+      } catch (Exception e) {
+        why = "unparseable response"
+      }
+      if (permission instanceof String && permission) {
+        if (permission in ["admin", "write"]) {
+          return true
+        }
+        echo "Permission denied for ${user}: has '${permission}' on " +
+             "${github_repo}, needs write or admin"
+        return false
+      }
+      why = why ?: "response without a permission"
+    }
+    echo "Permission lookup for ${user} failed (${why}), " +
+         "attempt ${attempt} of ${api_attempts}"
   }
-  // The permission endpoint needs push access for the token; fall back to
-  // org membership rather than locking everyone out, but log it loudly
-  // because the fallback can disagree with author-ci-perms.yml.
-  echo "WARNING: permission lookup failed for ${user}; falling back to org membership"
-  return isOrgMember(user)
+  echo "PERMISSION LOOKUP FAILED for ${user} (${why}): denying.  This is a " +
+       "GitHub API or credential problem, not a decision about ${user}."
+  lookup_failed << user
+  return false
 }
 
+// Returns false when the label may still be on the PR.
 def removeLabel(String name) {
-  def code = sh(
-    script: "curl -s -o /dev/null -w '%{http_code}' -X DELETE " +
-            "-u \$GITHUB_STATUS_CREDS_USR:\$GITHUB_STATUS_CREDS_PSW " +
-            "'${github_api}/repos/${github_repo}/issues/${pr}/labels/${name}'",
-    returnStdout: true,
-  ).trim()
-  // 404 = already gone (e.g. author-ci-perms.yml won the removal race).
-  if (code != "200" && code != "404") {
-    echo "WARNING: could not remove label '${name}' (HTTP ${code}); " +
-         "the GitHub App needs issues write access on ${github_repo}"
+  def code = ""
+  for (int attempt = 1; attempt <= api_attempts; attempt++) {
+    if (attempt > 1) {
+      sleep(time: api_retry_wait, unit: "SECONDS")
+    }
+    code = sh(
+      script: "curl -s --max-time 20 -o /dev/null -w '%{http_code}' -X DELETE " +
+              "-u \$GITHUB_STATUS_CREDS_USR:\$GITHUB_STATUS_CREDS_PSW " +
+              "'${github_api}/repos/${github_repo}/issues/${pr}/labels/${name}' " +
+              "|| true",
+      returnStdout: true,
+    ).trim()
+    // 404 = already gone (e.g. author-ci-perms.yml won the removal race).
+    if (code == "200" || code == "404") {
+      return true
+    }
+  }
+  echo "WARNING: could not remove label '${name}' (HTTP ${code}); " +
+       "the GitHub App needs issues write access on ${github_repo}"
+  return false
+}
+
+// The comment and (re)opened paths trust the label's mere presence, so an
+// approval that could not be taken back is flagged on the build.
+def revokeApproval(String why) {
+  echo "Removing ${approval_label}: ${why}"
+  if (!removeLabel(approval_label)) {
+    unstable("'${approval_label}' is still on PR ${pr} and must be removed " +
+             "by hand: ${why}")
   }
 }
 
@@ -314,7 +364,6 @@ pipeline {
           }
 
           def approved = pr_labels.contains(approval_label)
-          def author_trusted = hasCiPermission(author)
           if (is_comment) {
             authorized = approved || hasCiPermission(env.comment_author)
           } else if (env.action == "labeled") {
@@ -330,26 +379,32 @@ pipeline {
             } else {
               // Strip the unauthorized approval: the opened/reopened and
               // comment paths trust the label's mere presence, so leaving
-              // it would only delay the leak until the next comment.
-              echo "Ignoring ${approval_label} added by ${env.sender}: needs write access"
-              removeLabel(approval_label)
+              // it would only delay the leak until the next comment.  A
+              // labeler who could not be looked up counts as unauthorized.
+              revokeApproval("added by ${env.sender}, who " +
+                (lookup_failed ? "could not be checked for" : "lacks") +
+                " write access")
             }
           } else if (env.action == "synchronize") {
-            authorized = author_trusted
+            authorized = hasCiPermission(author)
             if (!authorized && approved) {
               // New commits revoke a previous approval; a Ceph developer must
               // re-add the label after reviewing the new code.  ceph.git's
               // author-ci-perms.yml workflow removes it too; whichever side
               // wins the race, the other's removal 404s harmlessly.
-              echo "Removing ${approval_label}: PR was updated after approval"
-              removeLabel(approval_label)
+              revokeApproval("PR was updated after approval")
             }
           } else {  // opened, reopened
-            authorized = author_trusted || approved
+            authorized = approved || hasCiPermission(author)
           }
+          // Lookups only run when the outcome depends on them, so a failed
+          // one is always why an unauthorized event was turned away.
           currentBuild.description =
             "${prLink()} ${event_desc}: " +
-            (authorized ? "triggering [${checks}]" : "not authorized")
+            (authorized ? "triggering [${checks}]" :
+             lookup_failed ? "not authorized (GitHub permission lookup " +
+                             "failed for ${lookup_failed.join(', ')})" :
+             "not authorized")
         }
       }
     }
@@ -363,6 +418,25 @@ pipeline {
       when { expression { !skip_reason && !authorized } }
       steps {
         script {
+          if (lookup_failed) {
+            // GitHub couldn't be asked, so this says nothing about the PR:
+            // mark only the checks this event wanted, say how to retry, and
+            // make the build stand out in the job's history.
+            def retry = env.action == "labeled" ? "re-add '${approval_label}'" :
+                        env.action == "created" ? "repeat the comment" :
+                        "comment 'jenkins retest'"
+            all_checks.each { key, context ->
+              if (checks.tokenize(" ").contains(key)) {
+                postStatus(context, "pending",
+                  "GitHub permission lookup failed; ${retry} in a few " +
+                  "minutes or ask a Ceph developer",
+                  "${env.BUILD_URL}")
+              }
+            }
+            unstable("GitHub permission lookup failed for " +
+                     "${lookup_failed.join(', ')}; nothing was triggered")
+            return
+          }
           // Leave every applicable check pending so required contexts show
           // what's blocking, and nothing runs until the label is (re-)added.
           all_checks.each { key, context ->
