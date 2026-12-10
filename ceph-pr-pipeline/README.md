@@ -161,9 +161,8 @@ validation or one-off manual windows builds.
 - Comment phrases (org members always, others only while labeled):
   `jenkins retest ...` re-runs everything; `jenkins test <check>` runs one of
   `make check`, `make check arm64`, `api`, `windows`, `signed`, `submodules`.
-  Bare `jenkins test` runs nothing.  `jenkins test make check ppc64le` is
-  handled by the standalone `ceph-pull-requests-ppc64le` freestyle job (fed
-  by the same webhook), not by this pipeline.
+  Bare `jenkins test` runs nothing.  `jenkins test make check ppc64le` runs
+  nothing either: the `ceph-pull-requests-ppc64le` job is in the attic.
 
 ## Rollout
 

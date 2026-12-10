@@ -131,7 +131,7 @@ Every job for that repository names the credential in
 ``token-credential-id`` and filters the events it wants with
 ``regex-filter-expression``; see ``ceph-dashboard-pull-requests`` for a job
 that builds on PR open/push and on a trigger phrase, and
-``ceph-pull-requests-ppc64le`` for a phrase-only job.
+``ceph-volume-unit-tests`` for a phrase-only job.
 
 The plugin injects no ``ghprb*`` variables and posts no statuses, so each
 job concatenates ``scripts/build_utils.sh`` and
