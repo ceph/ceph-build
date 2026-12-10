@@ -1,0 +1,276 @@
+// Trusted front end for pull-request jobs whose build runs the PR's own code.
+//
+// Each job in trigger_jobs receives its repo's pull_request/issue_comment
+// webhook (generic webhook trigger, see the JJB definitions), authorizes the
+// event, starts the worker jobs and posts their commit statuses.  The worker
+// jobs bind no credentials: every GitHub call is made here, on the
+// controller, where no pull request's code runs.
+//
+// Authorization: the commenter (issue_comment) or the PR author
+// (pull_request) needs write or admin on the repo, or the PR must carry the
+// ci-approved label.  Manual builds (ghprbPullId set by hand) skip the check.
+
+import groovy.transform.Field
+
+@Field String github_api = "https://api.github.com"
+@Field String github_credential = "github-app-ceph-jenkins"
+@Field String approval_label = "ci-approved"
+@Field String trusted_node = "built-in"
+
+// Trigger job -> repo and worker jobs.  context is the commit status
+// context.  A worker with a name runs for a comment only when the comment
+// says "jenkins test <name>" or "jenkins test all"; a pull_request event or
+// a manual build runs every worker.
+@Field Map trigger_jobs = [
+  "ceph-build-pull-requests-trigger": [
+    repo: "ceph/ceph-build",
+    workers: [[job: "ceph-build-pull-requests", context: "ceph-build tests"]],
+  ],
+  "ceph-website-prs-trigger": [
+    repo: "ceph/ceph.io",
+    workers: [[
+      job: "ceph-website-prs",
+      context: "Compiling site",
+      success_comment: "Site built/updated successfully!  https://{pr}.ceph.io",
+    ]],
+  ],
+  "ceph-volume-unit-tests-trigger": [
+    repo: "ceph/ceph",
+    workers: [[job: "ceph-volume-unit-tests", context: "ceph-volume unit tests"]],
+  ],
+  "cephadm-ansible-prs-trigger": [
+    repo: "ceph/cephadm-ansible",
+    workers: [
+      [job: "cephadm-ansible-prs-flake8", context: "Testing: flake8", name: "flake8"],
+      [job: "cephadm-ansible-prs-mypy", context: "Testing: mypy", name: "mypy"],
+      [job: "cephadm-ansible-prs-unittests", context: "Testing: unittests", name: "unittests"],
+      [job: "cephadm-ansible-prs-el9-functional", context: "Testing: el9-functional", name: "el9-functional"],
+      [job: "cephadm-ansible-prs-el10-functional", context: "Testing: el10-functional", name: "el10-functional"],
+    ],
+  ],
+]
+
+@Field String repo = ""
+@Field String pr = ""
+@Field String head_sha = ""
+@Field String source_branch = ""
+@Field String target_branch = ""
+@Field String pull_title = ""
+@Field String pull_link = ""
+@Field List workers = []
+@Field boolean authorized = false
+
+@NonCPS
+def selectWorkers(List all, String comment) {
+  if (!comment) {
+    return all
+  }
+  return all.findAll { w ->
+    !w.name || comment =~ "(?is)jenkins\\s+test\\s+(${w.name}|all)\\b"
+  }
+}
+
+def onTrustedNode(Closure body) {
+  node(trusted_node) {
+    withCredentials([usernamePassword(
+      credentialsId: github_credential,
+      usernameVariable: "GITHUB_USER",
+      passwordVariable: "GITHUB_TOKEN",
+    )]) {
+      body()
+    }
+  }
+}
+
+// One request to a path under the repo's API; call inside onTrustedNode.
+// The path is built from validated values only and the body goes through a
+// file, so nothing from GitHub is spliced into the shell script.
+// Returns [code: HTTP status, text: response body].
+def gh(String method, String path, Map body = null) {
+  def body_file = ""
+  if (body != null) {
+    body_file = "gh-body.json"
+    writeFile(file: body_file, text: groovy.json.JsonOutput.toJson(body))
+  }
+  def out = ""
+  withEnv([
+    "GH_METHOD=${method}",
+    "GH_URL=${github_api}/repos/${repo}/${path}",
+    "GH_BODY_FILE=${body_file}",
+  ]) {
+    out = sh(returnStdout: true, script: '''#!/bin/bash
+      args=()
+      [ -n "$GH_BODY_FILE" ] && args=(-d "@$GH_BODY_FILE")
+      curl -s -m 60 --retry 2 -w '\\n%{http_code}' -X "$GH_METHOD" -u "$GITHUB_USER:$GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "${args[@]}" "$GH_URL" || true
+      [ -z "$GH_BODY_FILE" ] || rm -f "$GH_BODY_FILE"
+    ''').trim()
+  }
+  int cut = out.lastIndexOf("\n")
+  return [
+    code: cut < 0 ? out : out.substring(cut + 1),
+    text: cut < 0 ? "" : out.substring(0, cut),
+  ]
+}
+
+// Anything but a 200 is an error, so an API failure is never read as an
+// answer.
+def ghGet(String path) {
+  def r = gh("GET", path)
+  if (r.code != "200") {
+    error("GitHub API ${repo}/${path} returned ${r.code ?: 'no response'}")
+  }
+  return readJSON(text: r.text)
+}
+
+def hasWriteAccess(String user) {
+  // Not a user login (a bot's "name[bot]"): no permission to look up.
+  if (!(user ==~ /[A-Za-z0-9-]+/)) {
+    return false
+  }
+  def permission = ghGet("collaborators/${user}/permission").permission
+  return permission == "admin" || permission == "write"
+}
+
+def hasApprovalLabel() {
+  return ghGet("issues/${pr}/labels").collect { it.name }.contains(approval_label)
+}
+
+def postStatus(Map w, String state, String description, String url) {
+  def context = "${params.STATUS_PREFIX ?: ''}${w.context}".toString()
+  def r = gh("POST", "statuses/${head_sha}", [
+    state: state, context: context, description: description, target_url: url,
+  ])
+  if (r.code != "201") {
+    unstable("could not set status '${context}' to ${state} (HTTP ${r.code ?: 'no response'})")
+  }
+}
+
+// GitHub has computed refs/pull/N/merge for the PR's current head (or the PR
+// is closed and it never will).  readJSON gives JSON null as an object that
+// is not Groovy null, so test for the two real values.
+def mergeKnown(data) {
+  return data.state != "open" || data.mergeable == true || data.mergeable == false
+}
+
+def evaluateEvent() {
+  def cfg = trigger_jobs[env.JOB_BASE_NAME]
+  if (cfg == null) {
+    error("${env.JOB_BASE_NAME} has no entry in trigger_jobs")
+  }
+  repo = cfg.repo
+  pr = (env.ghprbPullId ?: env.pr_number ?: "").trim()
+  if (!(pr ==~ /[0-9]+/)) {
+    error("no PR number (ghprbPullId or pr_number)")
+  }
+  def user = (env.comment_author ?: env.pr_author ?: "").trim()
+  workers = selectWorkers(cfg.workers, env.comment_body ?: "")
+  if (!workers) {
+    echo "The comment names none of this job's tests; not building"
+    return
+  }
+  onTrustedNode {
+    if (user && !hasWriteAccess(user) && !hasApprovalLabel()) {
+      echo "${user} lacks write access and PR ${pr} has no ${approval_label} label; not building"
+      return
+    }
+    // The workers check out refs/pull/N/merge, which GitHub recomputes
+    // after a push; mergeable is null until it has.  Starting a worker
+    // before that would test the previous head.
+    def data = ghGet("pulls/${pr}")
+    for (int i = 0; i < 6 && !mergeKnown(data); i++) {
+      sleep(time: 10, unit: "SECONDS")
+      data = ghGet("pulls/${pr}")
+    }
+    head_sha = "${data.head.sha}"
+    if (!(head_sha ==~ /[0-9a-f]{40}/)) {
+      error("could not resolve ${repo} PR ${pr}")
+    }
+    source_branch = "${data.head.ref}"
+    target_branch = "${data.base.ref}"
+    pull_title = "${data.title}"
+    pull_link = "${data.html_url}"
+    // A conflicted PR has no merge ref for its head: say so and stop.
+    if (data.mergeable == false) {
+      echo "PR ${repo}#${pr} has merge conflicts; not building"
+      for (w in workers) {
+        postStatus(w, "error", "PR has merge conflicts; resolve and push to run CI", env.BUILD_URL)
+      }
+      return
+    }
+    authorized = true
+  }
+  if (authorized) {
+    echo "PR ${repo}#${pr} (${source_branch} -> ${target_branch}) at ${head_sha}"
+    currentBuild.description = "<a href=\"${pull_link}\">${repo}#${pr}</a>"
+  }
+}
+
+// Start one worker, then report it the way its own EXIT trap used to:
+// pending once it is running, success or failure when its build steps end.
+def runWorker(Map w) {
+  def run = build(
+    job: w.job,
+    wait: false,
+    waitForStart: true,
+    parameters: [
+      string(name: "ghprbPullId", value: pr),
+      string(name: "ghprbActualCommit", value: head_sha),
+      string(name: "ghprbSourceBranch", value: source_branch),
+      string(name: "ghprbTargetBranch", value: target_branch),
+      string(name: "ghprbPullTitle", value: pull_title),
+      string(name: "ghprbPullLink", value: pull_link),
+    ]
+  )
+  def url = run.absoluteUrl
+  currentBuild.description += " <a href=\"${url}\">${w.job} #${run.number}</a>"
+  onTrustedNode {
+    postStatus(w, "pending", "${w.context} running", url)
+  }
+  waitUntil(initialRecurrencePeriod: 15000, quiet: true) {
+    run.result != null
+  }
+  def result = run.result
+  echo "${w.job} #${run.number}: ${result}"
+  onTrustedNode {
+    if (result == "SUCCESS") {
+      postStatus(w, "success", "${w.context} succeeded", url)
+      if (w.success_comment) {
+        def r = gh("POST", "issues/${pr}/comments", [body: w.success_comment.replace("{pr}", pr)])
+        if (r.code != "201") {
+          unstable("could not comment on PR ${pr} (HTTP ${r.code ?: 'no response'})")
+        }
+      }
+    } else {
+      postStatus(w, "failure", "${w.context} failed", url)
+    }
+  }
+}
+
+pipeline {
+  // The GitHub calls take a controller executor for a few seconds each;
+  // nothing is held while the workers run.
+  agent none
+  stages {
+    stage("authorize") {
+      steps {
+        script {
+          evaluateEvent()
+        }
+      }
+    }
+    stage("run") {
+      when {
+        expression { authorized }
+      }
+      steps {
+        script {
+          def branches = [:]
+          workers.each { w ->
+            branches[w.job] = { runWorker(w) }
+          }
+          parallel(branches)
+        }
+      }
+    }
+  }
+}
