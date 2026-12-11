@@ -12,6 +12,17 @@ It assumes the following:
 
 The role is idempotent but it should be noted that the Jenkins service will be restarted when updating or installing plugins.  You will be prompted at the beginning of the playbook run if you're okay with restarting the service.
 
+Security updates
+----------------
+
+``tasks/unattended-upgrades.yml`` makes security updates install by themselves without restarting services: needrestart only lists the services that need a restart, and ``unattended-upgrades`` skips every package in ``jenkins_unattended_upgrades_blacklist`` (``defaults/main.yml``), which holds the packages whose upgrade restarts, reloads or replaces a running service.  Those packages, and reboots, are left for a maintenance window.  When a new service is added to the controller, add its package to the list.
+
+To run only these tasks::
+
+    ansible-playbook controller.yml --limit jenkins.ceph.com --tags unattended-upgrades
+
+``jenkins_unattended_upgrades: false`` skips them; it does not undo them.
+
 Initial Installation
 --------------------
 

@@ -8,3 +8,67 @@ letsencrypt_email: 'ceph-infra@redhat.com'
 #   - 'translation'
 #   - 'preSCMbuildstep'
 #   - 'gravatar'
+
+# Security updates install by themselves, without service restarts.
+jenkins_unattended_upgrades: true
+# Packages unattended-upgrades leaves alone because their upgrade restarts,
+# reloads or replaces a running service on the controller. Python regexes
+# matched from the start of the package name.
+jenkins_unattended_upgrades_blacklist:
+  # Jenkins and its JVM
+  - "jenkins$"
+  - "openjdk-"
+  # web, databases, queue, mail
+  - "nginx"
+  - "libnginx-mod-"
+  - "postgresql"
+  - "rabbitmq-server$"
+  - "erlang"
+  - "postfix"
+  # containers
+  - "docker.io$"
+  - "containerd$"
+  - "runc$"
+  - "cgroupfs-mount$"
+  - "lxcfs$"
+  - "snapd$"
+  # init, login, system bus
+  - "systemd"
+  - "libsystemd"
+  - "libnss-systemd"
+  - "libpam-systemd"
+  - "udev$"
+  - "libudev1"
+  - "dbus"
+  - "polkitd$"
+  - "accountsservice$"
+  - "packagekit"
+  - "openssh-"
+  # network, firewall, time
+  - "ifupdown"
+  - "resolvconf$"
+  - "networkd-dispatcher$"
+  - "ubuntu-fan$"
+  - "ufw$"
+  - "crowdsec"
+  - "ntp$"
+  # storage
+  - "lvm2$"
+  - "dmeventd$"
+  - "multipath-tools"
+  - "udisks2$"
+  # logging, scheduling, monitoring
+  - "rsyslog$"
+  - "cron$"
+  - "at$"
+  - "nagios-nrpe"
+  - "prometheus-node-exporter"
+  - "alloy$"
+  # boot and console
+  - "apparmor$"
+  - "apport"
+  - "irqbalance$"
+  - "finalrd$"
+  - "plymouth"
+  - "console-setup"
+  - "keyboard-configuration"
