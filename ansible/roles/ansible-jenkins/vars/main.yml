@@ -6,6 +6,9 @@ jenkins:
   dependencies: # Jenkins dependencies
     - 'git'
     - 'curl'
+    # used by pipeline steps that run on the built-in node
+    - 'jq'
+    - 'openssl'
     - 'nginx'
     - 'default-jdk'
   config_file: '/etc/default/jenkins'
