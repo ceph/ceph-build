@@ -940,11 +940,16 @@ pipeline {
             // The shaman build status must be updated regardless of which
             // upload backend is enabled (cve-pipeline runs with
             // CHACRA_UPLOAD=false), so this lives on the parent stage.
+            // A cell that also builds the container reports completed after
+            // the container stage: teuthology schedules cephadm jobs once
+            // shaman says completed, and they fail if the image isn't there.
             post {
               success {
                 script {
-                  def os = get_os_info(env.DIST)
-                  sh "./scripts/update_shaman.sh completed ceph ${os.name} ${os.version_name} ${env.ARCH}"
+                  if (!(env.CI_CONTAINER == 'true' && container_distros.contains(env.DIST))) {
+                    def os = get_os_info(env.DIST)
+                    sh "./scripts/update_shaman.sh completed ceph ${os.name} ${os.version_name} ${env.ARCH}"
+                  }
                 }
               }
               unsuccessful {
@@ -961,9 +966,28 @@ pipeline {
             }
             environment {
               CONTAINER_REPO_CREDS = credentials("${env.JOB_NAME == 'cve-pipeline' ? 'quay-int-ci-robot' : 'quay-ceph-io-ceph-ci'}")
+              SHAMAN_API_KEY = credentials('shaman-api-key')
             }
             steps {
               script { doContainerStage() }
+            }
+            post {
+              success {
+                script {
+                  if (params.THROWAWAY == false) {
+                    def os = get_os_info(env.DIST)
+                    sh "./scripts/update_shaman.sh completed ceph ${os.name} ${os.version_name} ${env.ARCH}"
+                  }
+                }
+              }
+              unsuccessful {
+                script {
+                  if (params.THROWAWAY == false) {
+                    def os = get_os_info(env.DIST)
+                    sh "./scripts/update_shaman.sh failed ceph ${os.name} ${os.version_name} ${env.ARCH}"
+                  }
+                }
+              }
             }
           }
           stage("registry upload") {
