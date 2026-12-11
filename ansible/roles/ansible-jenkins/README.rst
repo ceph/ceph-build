@@ -21,3 +21,16 @@ To set up a new Jenkins server from scratch:
 2. ``cp examples/controller.yml .``
 3. ``ansible-playbook controller.yml --limit="new.jenkins.example.com" --extra-vars="{github_oauth_client: 'foo',github_oauth_secret: 'bar'}"``
 4. Continue with https://github.com/ceph/ceph-sepia-secrets/blob/main/jenkins-controller.rst
+
+Configuration as Code
+---------------------
+
+The Jenkins Configuration as Code (JCasC) files of a controller are in the secrets repository, in ``ansible/secrets/jenkins-casc/<controller hostname>/*.yaml``.  ``tasks/casc.yml`` installs them in ``/var/lib/jenkins/casc``, removes every other YAML file from that directory and makes it the persistent JCasC source.  A controller without such a directory is left alone.
+
+To apply a change without restarting Jenkins, export ``JENKINS_ADMIN_USER`` and ``JENKINS_ADMIN_TOKEN`` (a Jenkins administrator and their API token) and run only these tasks::
+
+    ansible-playbook controller.yml --limit jenkins.ceph.com --tags casc
+
+Each file is checked by the running Jenkins before it is installed.  Without the two variables the files are installed unchecked and load at the next Jenkins start; a file Jenkins cannot apply, for example one that configures a plugin that is not installed, stops that start.
+
+Removing a file from the secrets repository removes it from the controller, so Jenkins stops applying it.  It does not undo what the file configured: to unset something, commit the empty setting (``libraries: []``) and run the tasks before removing the file.
