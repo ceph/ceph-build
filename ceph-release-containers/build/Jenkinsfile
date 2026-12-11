@@ -80,6 +80,11 @@ pipeline {
                 }
               }
             }
+            post {
+              always {
+                sh './scripts/cleanup_credentials.sh'
+              }
+            }
           }
         }
       }
@@ -122,6 +127,11 @@ pipeline {
               fi
               '''
           }
+        }
+      }
+      post {
+        always {
+          sh './scripts/cleanup_credentials.sh'
         }
       }
     }

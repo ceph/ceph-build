@@ -52,6 +52,11 @@ pipeline {
             }
           }
         }
+        post {
+          always {
+            sh './scripts/cleanup_credentials.sh'
+          }
+        }
       }
     }
   }

@@ -118,6 +118,15 @@ Scripts that may hang should be using the ``timeout`` command::
 The above command will make the job expire after ten minutes (the argument is
 in seconds).
 
+Builders are shared and long-lived, so a job must not leave credentials on
+them.  A job that writes a credential file or logs in to a registry (``podman
+login``, ``~/.chacractl``, ``~/.aws/credentials``, a pulp-cli config...) runs
+``scripts/cleanup_credentials.sh`` as its last post-build step, whatever the
+build result: an always-run ``postbuildscript`` publisher in freestyle and
+matrix jobs (``execute-on: axes``), ``post { always { ... } }`` in pipelines.
+Add any new credential file to that script.  It refuses to run on a node
+with more than one executor, where another build could be using the files.
+
 Pull Request Jobs
 -----------------
 Pull request jobs are fired by the `Generic Webhook Trigger

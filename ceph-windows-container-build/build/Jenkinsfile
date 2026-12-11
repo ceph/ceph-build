@@ -74,6 +74,7 @@ pipeline {
         ls -lh ceph.zip 2>/dev/null || true
       """
       archiveArtifacts(artifacts: "artifacts/**", allowEmptyArchive: true)
+      sh './ceph-build/scripts/cleanup_credentials.sh'
     }
   }
 }
