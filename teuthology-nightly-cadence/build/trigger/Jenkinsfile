@@ -4,7 +4,7 @@
  * tentacle and squid: one rotating suite daily (+smoke on Sundays). Manual builds use the selected CEPH_BRANCH and CADENCE.
  */
 pipeline {
-    agent any
+    agent { label "built-in" }
     options {
         buildDiscarder(logRotator(numToKeepStr: '40'))
         skipDefaultCheckout()

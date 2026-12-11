@@ -9,7 +9,7 @@ import groovy.transform.Field
 @Field String ceph_repo_credentials = "jenkins-build"
 
 pipeline {
-  agent any
+  agent { label "built-in" }
   stages {
     stage("build arch-specific images") {
       matrix {
