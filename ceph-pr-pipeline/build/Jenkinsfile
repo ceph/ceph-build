@@ -285,32 +285,18 @@ def finalizePendingStatuses(String state, String description) {
 // In short: abort an older same-PR build only when its head is outdated
 // or this build's CHECKS fully cover the older build's.  Same predicate
 // as cancelRunningPrBuilds in the trigger, which learned this lesson in
-// PR 69804.  Needs one-time in-process script approval.
-@NonCPS
+// PR 69804.  Both call the trusted library (trusted-library/), since a
+// sandboxed pipeline can't reach other builds.  Best effort: a failure
+// must not stop this build.
 def abortOlderBuilds() {
-  def me = currentBuild.rawBuild
-  def my_sha = params.HEAD_SHA ?: ""
-  def my_checks = (params.CHECKS ?: "").tokenize(" ")
-  for (def b : me.getParent().getBuilds()) {
-    if (b.getNumber() >= me.getNumber() || !b.isBuilding()) {
-      continue
-    }
-    def b_params = b.getAction(hudson.model.ParametersAction.class)
-    def value = b_params?.getParameter("ghprbPullId")?.getValue()
-    if (value?.toString() != params.ghprbPullId) {
-      continue
-    }
-    def b_sha = b_params.getParameter("HEAD_SHA")?.getValue()?.toString() ?: ""
-    def b_checks = (b_params.getParameter("CHECKS")?.getValue()?.toString() ?: "")
-        .tokenize(" ")
-    if (my_sha && b_sha == my_sha && !my_checks.containsAll(b_checks)) {
-      println("Keeping build #${b.getNumber()}: " +
-              "same head, checks [${b_checks.join(' ')}] not fully covered " +
-              "by [${my_checks.join(' ')}]")
-      continue
-    }
-    println("Aborting superseded build #${b.getNumber()}")
-    b.getExecutor()?.interrupt(hudson.model.Result.ABORTED)
+  try {
+    library("ceph-build-trusted")
+    abortSuperseded.prBuilds(pr: params.ghprbPullId, sha: params.HEAD_SHA,
+                             checks: params.CHECKS)
+  } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+    throw e
+  } catch (Exception e) {
+    echo("WARNING: could not abort superseded builds: ${e}")
   }
 }
 

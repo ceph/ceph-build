@@ -99,38 +99,15 @@ def checkRateLimit() {
 }
 
 // Abort running builds of jobName, older than build newNumber, that are
-// building another commit of branch. Returns their build numbers. Only
-// builds of ceph-ci.git count: builds of ceph.git use the same branch names.
-@NonCPS
+// building another commit of branch. Returns their build numbers. A
+// sandboxed pipeline can't reach other builds, so the trusted library does
+// it (trusted-library/).
 def abortSupersededBuilds(String jobName, String branch, String sha1, int newNumber) {
-  def aborted = []
-  def job = jenkins.model.Jenkins.get().getItemByFullName(jobName)
-  if ( job == null ) {
-    return aborted
-  }
-  def searched = 0
-  for (def b : job.getBuilds()) {
-    if ( ++searched > supersedeSearchDepth ) {
-      break
-    }
-    if ( b.getNumber() >= newNumber || !b.isBuilding() ) {
-      continue
-    }
-    def buildParams = b.getAction(hudson.model.ParametersAction.class)
-    if ( buildParams?.getParameter("BRANCH")?.getValue()?.toString() != branch ) {
-      continue
-    }
-    if ( buildParams.getParameter("SHA1")?.getValue()?.toString() == sha1 ) {
-      continue
-    }
-    def repo = buildParams.getParameter("CEPH_REPO")?.getValue()?.toString()
-    if ( repo && !repo.endsWith("/ceph-ci") ) {
-      continue
-    }
-    b.getExecutor()?.interrupt(hudson.model.Result.ABORTED)
-    aborted << b.getNumber()
-  }
-  return aborted
+  library("ceph-build-trusted")
+  return abortSuperseded.devBuilds(
+    job: jobName, branch: branch, sha1: sha1,
+    olderThan: newNumber, searchDepth: supersedeSearchDepth,
+  )
 }
 
 // This encodes the same logic as the ceph-dev-new-trigger job.
@@ -299,19 +276,14 @@ pipeline {
                 }
               }
             } else {
-              def legacy_trigger_enabled = Jenkins.instance.getItem("ceph-dev-new-trigger").isBuildable();
-              if ( legacy_trigger_enabled ) {
-                println("skipped triggering since legacy trigger is enabled: ${pretty(paramsMap)}")
-              } else {
-                def triggeredBuild = build(
-                  job: job,
-                  parameters: paramsList,
-                  wait: false,
-                  waitForStart: true,
-                )
-                buildId = triggeredBuild.getId()
-                println("triggered legacy: ${pretty(paramsMap)}")
-              }
+              def triggeredBuild = build(
+                job: job,
+                parameters: paramsList,
+                wait: false,
+                waitForStart: true,
+              )
+              buildId = triggeredBuild.getId()
+              println("triggered legacy: ${pretty(paramsMap)}")
             }
             def buildUrl = new URI([env.JENKINS_URL, "job", job, buildId].join("/")).normalize()
             description = """\
