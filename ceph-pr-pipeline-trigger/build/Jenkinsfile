@@ -201,43 +201,18 @@ def postStatus(String context, String state, String description, String url) {
 // won't redo survives — "jenkins test submodules" after ci-approved must
 // not kill the six-check run the label started, stranding the other five
 // contexts at "canceled" with nothing queued to redo them (PR 69804).
-// Needs one-time in-process script approval (Jenkins model access from a
-// sandboxed pipeline).
-@NonCPS
+// A sandboxed pipeline can't reach other builds, so the trusted library
+// does it (trusted-library/).  Best effort: a failure must not stop the
+// new run.
 def cancelRunningPrBuilds(String pr_number, String new_sha, String new_checks) {
-  def wanted = new_checks.tokenize(" ")
-  def job = jenkins.model.Jenkins.get().getItemByFullName(pipeline_job)
-  if (job == null) {
-    return
-  }
-  for (def b : job.getBuilds()) {
-    if (!b.isBuilding()) {
-      continue
-    }
-    def params = b.getAction(hudson.model.ParametersAction.class)
-    if (params?.getParameter("ghprbPullId")?.getValue()?.toString() != pr_number) {
-      continue
-    }
-    def b_sha = params.getParameter("HEAD_SHA")?.getValue()?.toString() ?: ""
-    def b_checks = (params.getParameter("CHECKS")?.getValue()?.toString() ?: "")
-        .tokenize(" ")
-    if (b_sha == new_sha && !wanted.containsAll(b_checks)) {
-      println("Keeping ${pipeline_job} build #${b.getNumber()}: " +
-              "same head, checks [${b_checks.join(' ')}] not fully covered " +
-              "by [${wanted.join(' ')}]")
-      continue
-    }
-    // Handles an edge case where Jenkins thinks a killed build
-    // is still running. getExecutor() returns nothing so there's
-    // nothing to abort
-    def exec = b.getExecutor()
-    if (exec == null) {
-      println("Skipping ${pipeline_job} build #${b.getNumber()}: " +
-              "marked as building but has no executor")
-      continue
-    }
-    println("Aborting superseded ${pipeline_job} build #${b.getNumber()}")
-    exec.interrupt(hudson.model.Result.ABORTED)
+  try {
+    library("ceph-build-trusted")
+    abortSuperseded.prBuilds(job: pipeline_job, pr: pr_number,
+                             sha: new_sha, checks: new_checks)
+  } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+    throw e
+  } catch (Exception e) {
+    echo("WARNING: could not abort superseded ${pipeline_job} builds: ${e}")
   }
 }
 

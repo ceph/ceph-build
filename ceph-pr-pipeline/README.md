@@ -175,30 +175,9 @@ validation or one-off manual windows builds.
    API call rather than once per run), `dgalloway-docker-hub`,
    `doli-lrc-pr-builds` (RGW keys for the `ceph-pr-builds` user on the doli
    LRC), `ceph_win_ci_private_key`.
-2. Deploy both jobs with JJB, then pre-approve the sandbox signatures in
-   Manage Jenkins → Script Console:
-
-   ```groovy
-   import org.jenkinsci.plugins.scriptsecurity.scripts.ScriptApproval
-   [
-     'method org.jenkinsci.plugins.workflow.support.steps.build.RunWrapper getRawBuild',
-     'method hudson.model.Run getParent',
-     'method hudson.model.Job getBuilds',
-     'method jenkins.model.HistoricalBuild getNumber',
-     'method jenkins.model.HistoricalBuild isBuilding',
-     'method hudson.model.Actionable getAction java.lang.Class',
-     'method hudson.model.ParametersAction getParameter java.lang.String',
-     'method hudson.model.StringParameterValue getValue',
-     'method hudson.model.Run getExecutor',
-     'method hudson.model.Executor interrupt hudson.model.Result',
-     'staticField hudson.model.Result ABORTED',
-     'staticMethod jenkins.model.Jenkins get',
-     'method jenkins.model.Jenkins getItemByFullName java.lang.String',
-   ].each { ScriptApproval.get().approveSignature(it) }
-   ```
-
-   (If a run reports a differently-resolved signature, approve exactly what
-   it prints at In-process Script Approval.)
+2. Deploy both jobs with JJB, and set up the `ceph-build-trusted` pipeline
+   library once (`trusted-library/README.md`).  The jobs use it to abort
+   superseded builds; they need no script approvals.
 3. Test side by side: run `ceph-pr-pipeline` manually with a PR number and
    `STATUS_PREFIX=pipeline/` so required contexts are untouched.
 4. Add the webhook:
