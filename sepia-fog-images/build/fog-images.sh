@@ -364,6 +364,17 @@ EOF
     git checkout -f $CMANSIBLEBRANCH
   fi
 
+  # Clone or update ceph-sepia-secrets: the ansible phase takes its inventory
+  # and secrets from it, so the agent needs nothing under /etc/ansible.  The
+  # Jenkinsfile exports GIT_ASKPASS, which answers with a GitHub App token.
+  cd $WORKSPACE
+  if [ ! -d ceph-sepia-secrets ]; then
+    git clone --depth 1 https://x-access-token@github.com/ceph/ceph-sepia-secrets.git
+  else
+    git -C ceph-sepia-secrets fetch --depth 1 origin main
+    git -C ceph-sepia-secrets reset --hard FETCH_HEAD
+  fi
+
   rm -f $statefile
 }
 
@@ -596,7 +607,9 @@ phase_ansible () {
   # cephlab run covering every host so they're configured in parallel.
   # set ANSIBLE_CONFIG to allow teuthology to specify collections dir
   limit=$(awk '{printf "%s%s*", (NR > 1 ? ":" : ""), $1}' $statefile)
-  ANSIBLE_CONFIG=$WORKSPACE/teuthology/ansible.cfg ansible-playbook $WORKSPACE/ceph-cm-ansible/cephlab.yml -e ansible_ssh_user=ubuntu --limit="$limit"
+  export ANSIBLE_SECRETS_PATH=$WORKSPACE/ceph-sepia-secrets/ansible/secrets
+  inventory=$WORKSPACE/ceph-sepia-secrets/ansible/inventory
+  ANSIBLE_CONFIG=$WORKSPACE/teuthology/ansible.cfg ansible-playbook -i $inventory $WORKSPACE/ceph-cm-ansible/cephlab.yml -e ansible_ssh_user=ubuntu --limit="$limit"
 
   # prep-fog-capture runs per host: a minor-named capture (rocky_10.1) must
   # stay on its minor (the testnode role pins the repos), while a
@@ -605,7 +618,7 @@ phase_ansible () {
     ver=${distro##*_}
     scope=minor
     [ "$ver" == "${ver%%.*}" ] && scope=major
-    ANSIBLE_CONFIG=$WORKSPACE/teuthology/ansible.cfg ansible-playbook $WORKSPACE/ceph-cm-ansible/tools/prep-fog-capture.yml -e ansible_ssh_user=ubuntu -e rocky_upgrade_scope=$scope --limit="${host}*"
+    ANSIBLE_CONFIG=$WORKSPACE/teuthology/ansible.cfg ansible-playbook -i $inventory $WORKSPACE/ceph-cm-ansible/tools/prep-fog-capture.yml -e ansible_ssh_user=ubuntu -e rocky_upgrade_scope=$scope --limit="${host}*"
   done 3< $statefile
 }
 

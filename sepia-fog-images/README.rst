@@ -35,7 +35,7 @@ These steps should only have to be performed when the agent is rebuilt but it's 
 
 **NOTE:** This job also relies on:
 
-- ceph-sepia-secrets_ -- If the job is being run on a teuthology host, ``/etc/ansible`` should already be symlinked to a ceph-sepia-secrets checkout.
+- ceph-sepia-secrets_ -- cloned into the workspace with the ``github-app-ceph-jenkins`` token; the ansible phase takes its inventory and secrets from that clone.
 - ceph-cm-ansible/tools_ -- ``prep-fog-capture.yml`` preps a host for capturing.
 - The fsck postinit hook on the FOG server (``/images/dev/postinitscripts/fsck_before_capture.sh``, sourced by ``fog.postinit``).  The job refreshes it over ssh when it can, but installing it once by hand is enough for ``FSCKMETHOD=fog-postinit``.
 - ssh access as ``jenkins-unprivileged`` to the dnsmasq server (``soko01``) -- the job runs ``sudo pxe-target <host> <fog|maas>`` there, which flips the host's ``dhcp-host=set:fog,...`` tag in ``/etc/dnsmasq.d/pok/front.conf`` and restarts dnsmasq.  Needed for ``FSCKMETHOD=maas-rescue`` and ``STARTWITHMAAS``.

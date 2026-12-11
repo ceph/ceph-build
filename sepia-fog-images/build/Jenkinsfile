@@ -32,7 +32,13 @@ pipeline {
 
         stage('Prepare') {
             steps {
-                phase 'prepare'
+                // the private ceph-sepia-secrets clone; git reads the GitHub App
+                // token through the askpass helper
+                withCredentials([usernamePassword(credentialsId: 'github-app-ceph-jenkins', usernameVariable: 'GITHUB_APP', passwordVariable: 'GITHUB_TOKEN')]) {
+                    withEnv(["GIT_ASKPASS=${env.WORKSPACE}/builder-reimage/build/git-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                        phase 'prepare'
+                    }
+                }
             }
         }
 
