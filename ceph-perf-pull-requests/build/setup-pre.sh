@@ -3,11 +3,6 @@ set -euxo pipefail
 
 : "${WORKSPACE:?}"
 : "${OSD_FLAVOR:?}"
-: "${CHECK_APP_ID:?}"
-: "${CHECK_INSTALL_ID:?}"
-: "${CHECK_NAME:?}"
-: "${CHECK_REPO_OWNER:?}"
-: "${CHECK_REPO_NAME:?}"
 
 cd "${WORKSPACE}/cbt"
 . /etc/os-release || ID=ubuntu
