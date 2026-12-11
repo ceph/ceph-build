@@ -86,10 +86,11 @@ pipeline {
     }
     stage("make manifest-list image") {
       agent {
-        // exclude ppc64le: those nodes lack the github.com SSH host key
-        // needed to clone ceph-releases.git (and the /home/jenkins-build
-        // paths assumed below)
-        label "(installed-os-centos9||installed-os-noble)&&!ppc64le"
+        // Name the arches rather than "!ppc64le": a negation also matches
+        // agents that are not pool builders.  ppc64le nodes lack the
+        // github.com SSH host key needed to clone ceph-releases.git (and
+        // the /home/jenkins-build paths assumed below).
+        label "(installed-os-centos9||installed-os-noble)&&(x86_64||arm64)"
       }
       environment {
         CONTAINER_REPO_HOSTNAME = 'quay.ceph.io'

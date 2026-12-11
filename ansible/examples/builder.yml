@@ -24,6 +24,15 @@
   vars:
     venv: "/home/{{ ansible_user }}/.venv"
   tasks:
+    # An inventory with a jenkins_builders group (Sepia) also lists lab
+    # infrastructure hosts; --limit must not turn one of those into a builder.
+    - name: Refuse hosts outside the inventory's jenkins_builders group
+      assert:
+        that:
+          - "'jenkins_builders' not in groups or inventory_hostname in groups['jenkins_builders']"
+        fail_msg: "{{ inventory_hostname }} is not in the inventory's jenkins_builders group"
+      tags: always
+
     - name: install python3-venv deb
       apt:
         name: python3-venv
