@@ -3,12 +3,16 @@
 // filesystem, and recapturing it.  All the real logic lives in
 // sepia-fog-images/build/fog-images.sh; each stage runs one phase.
 
+// The lab ssh key (ubuntu on testnodes, jenkins-unprivileged on the dnsmasq
+// server) is only in an ssh agent while a phase runs.
 def phase(String name) {
-    sh "bash sepia-fog-images/build/fog-images.sh ${name}"
+    sshagent(credentials: ['lab-automation-ssh-key']) {
+        sh "bash sepia-fog-images/build/fog-images.sh ${name}"
+    }
 }
 
 pipeline {
-    agent { label 'teuthology' }
+    agent { label 'lab-automation' }
 
     environment {
         // SEPIA_IPMI_USR/_PSW, FOG_USR/_PSW; fog-images.sh maps these onto
@@ -28,7 +32,13 @@ pipeline {
 
         stage('Prepare') {
             steps {
-                phase 'prepare'
+                // the private ceph-sepia-secrets clone; git reads the GitHub App
+                // token through the askpass helper
+                withCredentials([usernamePassword(credentialsId: 'github-app-ceph-jenkins', usernameVariable: 'GITHUB_APP', passwordVariable: 'GITHUB_TOKEN')]) {
+                    withEnv(["GIT_ASKPASS=${env.WORKSPACE}/builder-reimage/build/git-askpass.sh", 'GIT_TERMINAL_PROMPT=0']) {
+                        phase 'prepare'
+                    }
+                }
             }
         }
 
