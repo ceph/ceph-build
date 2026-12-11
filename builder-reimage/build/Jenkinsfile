@@ -1,5 +1,5 @@
 pipeline {
-    agent { label 'teuthology' }
+    agent { label 'lab-automation' }
 
     environment {
         VENV_DIR = ".venv"
@@ -37,7 +37,7 @@ pipeline {
                         def machine = machines[i]
 
                         branches["Node-${machine}"] = {
-                            node('teuthology') {
+                            node('lab-automation') {
 
                                 def WORK_DIR = "${env.WORKSPACE}/ci-work-${machine}"
                                 def TARGET_FQDN = "${machine}.${env.DOMAIN}"
@@ -210,48 +210,51 @@ pipeline {
                                     }
 
                                     stage("Ansible-${machine}") {
-                                        withCredentials([
-                                            string(credentialsId: 'builder-api-token', variable: 'BUILDER_TOKEN'),
-                                            string(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS'),
-                                            usernamePassword(credentialsId: 'github-app-ceph-jenkins', usernameVariable: 'GITHUB_APP', passwordVariable: 'GITHUB_TOKEN')
-                                        ]) {
+                                        // ansible logs in to the builder with the lab key held by the ssh agent
+                                        sshagent(credentials: ['lab-automation-ssh-key']) {
+                                            withCredentials([
+                                                string(credentialsId: 'builder-api-token', variable: 'BUILDER_TOKEN'),
+                                                string(credentialsId: 'ansible-vault-pass', variable: 'VAULT_PASS'),
+                                                usernamePassword(credentialsId: 'github-app-ceph-jenkins', usernameVariable: 'GITHUB_APP', passwordVariable: 'GITHUB_TOKEN')
+                                            ]) {
 
-                                            sh """#!/bin/bash
-                                                set -euo pipefail
+                                                sh """#!/bin/bash
+                                                    set -euo pipefail
 
-                                                REPO_DIR="\$WORKSPACE/builder-reimage"
-                                                BUILD_DIR="\$REPO_DIR/build"
-                                                WORK_DIR="${WORK_DIR}"
-                                                TARGET_FQDN="${TARGET_FQDN}"
+                                                    REPO_DIR="\$WORKSPACE/builder-reimage"
+                                                    BUILD_DIR="\$REPO_DIR/build"
+                                                    WORK_DIR="${WORK_DIR}"
+                                                    TARGET_FQDN="${TARGET_FQDN}"
 
-                                                echo "[INFO] Running Ansible for \$TARGET_FQDN"
+                                                    echo "[INFO] Running Ansible for \$TARGET_FQDN"
 
-                                                mkdir -p "\$WORK_DIR"
+                                                    mkdir -p "\$WORK_DIR"
 
-                                                export GIT_ASKPASS="${GIT_ASKPASS_HELPER}"
-                                                export GIT_TERMINAL_PROMPT=0
+                                                    export GIT_ASKPASS="${GIT_ASKPASS_HELPER}"
+                                                    export GIT_TERMINAL_PROMPT=0
 
-                                                VAULT_FILE="/home/jenkins-build/.vault_pass.txt"
-                                                echo "\$VAULT_PASS" > "\$VAULT_FILE"
+                                                    VAULT_FILE="/home/jenkins-build/.vault_pass.txt"
+                                                    echo "\$VAULT_PASS" > "\$VAULT_FILE"
 
-                                                cd "\$BUILD_DIR"
+                                                    cd "\$BUILD_DIR"
 
-                                                bash prepare_env.sh "\$TARGET_FQDN" "\$WORK_DIR" false \
-                                                  https://x-access-token@github.com/ceph/ceph-build.git \
-                                                  https://x-access-token@github.com/ceph/ceph-cm-ansible.git \
-                                                  https://x-access-token@github.com/ceph/ceph-sepia-secrets.git \
-                                                  "${params.CEPH_BUILD_BRANCH}"
+                                                    bash prepare_env.sh "\$TARGET_FQDN" "\$WORK_DIR" false \
+                                                      https://x-access-token@github.com/ceph/ceph-build.git \
+                                                      https://x-access-token@github.com/ceph/ceph-cm-ansible.git \
+                                                      https://x-access-token@github.com/ceph/ceph-sepia-secrets.git \
+                                                      "${params.CEPH_BUILD_BRANCH}"
 
-                                                bash ansible_runner.sh \
-                                                  "\$TARGET_FQDN" \
-                                                  "\$WORK_DIR" \
-                                                  "${env.VENV_DIR}" \
-                                                  "${env.DETECTED_OS}" \
-                                                  "\$BUILDER_TOKEN" \
-                                                  "${env.LIBVIRT_ENABLED}"
-                                            """
+                                                    bash ansible_runner.sh \
+                                                      "\$TARGET_FQDN" \
+                                                      "\$WORK_DIR" \
+                                                      "${env.VENV_DIR}" \
+                                                      "${env.DETECTED_OS}" \
+                                                      "\$BUILDER_TOKEN" \
+                                                      "${env.LIBVIRT_ENABLED}"
+                                                """
 
-                                            archiveArtifacts artifacts: "ci-work-${machine}/ansible-logs/*.log", allowEmptyArchive: true
+                                                archiveArtifacts artifacts: "ci-work-${machine}/ansible-logs/*.log", allowEmptyArchive: true
+                                            }
                                         }
                                     }
 

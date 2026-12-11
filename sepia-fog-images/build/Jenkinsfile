@@ -3,12 +3,16 @@
 // filesystem, and recapturing it.  All the real logic lives in
 // sepia-fog-images/build/fog-images.sh; each stage runs one phase.
 
+// The lab ssh key (ubuntu on testnodes, jenkins-unprivileged on the dnsmasq
+// server) is only in an ssh agent while a phase runs.
 def phase(String name) {
-    sh "bash sepia-fog-images/build/fog-images.sh ${name}"
+    sshagent(credentials: ['lab-automation-ssh-key']) {
+        sh "bash sepia-fog-images/build/fog-images.sh ${name}"
+    }
 }
 
 pipeline {
-    agent { label 'teuthology' }
+    agent { label 'lab-automation' }
 
     environment {
         // SEPIA_IPMI_USR/_PSW, FOG_USR/_PSW; fog-images.sh maps these onto
