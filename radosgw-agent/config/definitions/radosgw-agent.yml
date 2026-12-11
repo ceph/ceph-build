@@ -72,3 +72,20 @@ If this is checked, then the binaries will be built and pushed to chacra even if
       - inject-passwords:
           global: true
           mask-password-params: true
+
+    publishers:
+      # remove the credential files this build left on the builder
+      - postbuildscript:
+          builders:
+            - role: SLAVE
+              execute-on: axes
+              build-on:
+                  - SUCCESS
+                  - UNSTABLE
+                  - FAILURE
+                  - NOT_BUILT
+                  - ABORTED
+              build-steps:
+                - shell:
+                    !include-raw-verbatim:
+                      - ../../../scripts/cleanup_credentials.sh

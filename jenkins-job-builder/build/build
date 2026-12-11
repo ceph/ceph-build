@@ -30,7 +30,12 @@ install_python_packages $TEMPVENV "pkgs[@]" latest
 # Each jenkins controller will write its own config file when the
 # jenkins-job-builder gets run
 JENKINS_FQDN=$(echo $JENKINS_URL | awk -F/ '{print $3}')
-JJB_CONFIG="$HOME/.jenkins_jobs.$JENKINS_FQDN.ini"
+# The config holds the API token: keep it in a private per-build directory
+# (removed on exit and by the post-build step) instead of the builder's
+# home directory.
+mkdir -p "$WORKSPACE@tmp"
+JJB_CONFIG_DIR=$(mktemp -d "$WORKSPACE@tmp/jjb-config.XXXXXX")
+JJB_CONFIG="$JJB_CONFIG_DIR/jenkins_jobs.$JENKINS_FQDN.ini"
 
 # JJB only reconfigures jobs whose generated XML md5 differs from its local
 # cache.  Builders are ephemeral (reimaged regularly), so that cache is almost
@@ -57,7 +62,7 @@ if [ "$FORCE" != true ]; then
 fi
 # Snapshot the cache even if a later step fails so the next run can pick up
 # from whatever this one managed to update.
-trap 'tar -czf "$WORKSPACE/$CACHE_TAR" -C "$CACHE_DIR" .' EXIT
+trap 'rm -rf "$JJB_CONFIG_DIR"; tar -czf "$WORKSPACE/$CACHE_TAR" -C "$CACHE_DIR" .' EXIT
 
 # slap the programatically computed JJB config using env vars from Jenkins
 cat > $JJB_CONFIG << EOF
@@ -88,14 +93,14 @@ for dir in `find . -maxdepth 1 -path ./.git -prune -o -type d -print`; do
         if [ -f "$dir/config/JENKINS_URL" ]; then
             JENKINS_URL_OVERRIDE=$(cat $dir/config/JENKINS_URL)
             echo "found JENKINS_URL override file.  using $JENKINS_URL_OVERRIDE"
-            JJB_CONFIG="$HOME/.jenkins_jobs.$JENKINS_URL_OVERRIDE.ini"
+            JJB_CONFIG="$JJB_CONFIG_DIR/jenkins_jobs.$JENKINS_URL_OVERRIDE.ini"
         else
-            JJB_CONFIG="$HOME/.jenkins_jobs.jenkins.ceph.com.ini"
+            JJB_CONFIG="$JJB_CONFIG_DIR/jenkins_jobs.jenkins.ceph.com.ini"
         fi
 
         # Each jenkins-job-builder job should only update the controller
         # that started it.  This prevents collisions.
-        if [[ "$JJB_CONFIG" == "$HOME/.jenkins_jobs.$JENKINS_FQDN.ini" ]]; then
+        if [[ "$JJB_CONFIG" == "$JJB_CONFIG_DIR/jenkins_jobs.$JENKINS_FQDN.ini" ]]; then
             # Test the definitions first
             $VENV/jenkins-jobs --log_level DEBUG --conf $JJB_CONFIG test $definitions_dir -o $TEMPDIR
 
@@ -108,7 +113,7 @@ for dir in `find . -maxdepth 1 -path ./.git -prune -o -type d -print`; do
 done
 
 # Set JJB_CONFIG back to the one our controller wrote so the var can be used in the deletion task below
-JJB_CONFIG="$HOME/.jenkins_jobs.$JENKINS_FQDN.ini"
+JJB_CONFIG="$JJB_CONFIG_DIR/jenkins_jobs.$JENKINS_FQDN.ini"
 
 # Delete jobs our controller has that didn't get job xml written during `jenkins-jobs test`
 # jenkins-job-builder doesn't get a config written so we `grep -v it` so it doesn't get deleted.

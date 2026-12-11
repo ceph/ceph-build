@@ -68,4 +68,4 @@ If this is checked, JJB will wipe out its cache and force each job to align with
                   - FAILURE
                   - ABORTED
               build-steps:
-                - shell: 'rm $HOME/.jenkins_jobs.*.ini'
+                - shell: 'rm -rf "$WORKSPACE@tmp"/jjb-config.*'

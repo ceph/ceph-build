@@ -82,5 +82,9 @@ pipeline {
         aborted {
             phase 'cleanup'
         }
+        cleanup {
+            // "maas login" saved the API key in ~/.maascli.db
+            sh 'maas logout jenkins || true'
+        }
     }
 }
