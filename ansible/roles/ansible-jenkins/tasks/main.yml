@@ -1,3 +1,7 @@
 ---
 - include_tasks: jenkins.yml
   tags: jenkins
+
+# import_tasks, so that --tags casc reaches the tasks
+- import_tasks: casc.yml
+  tags: casc

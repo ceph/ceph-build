@@ -2,6 +2,14 @@
 placeholder: 'placeholder'
 jenkins_port: 8080
 letsencrypt_email: 'ceph-infra@redhat.com'
+# Jenkins admin and their API token: lets casc.yml apply Configuration as Code
+# changes without a restart.
+jenkins_admin_user: "{{ lookup('env', 'JENKINS_ADMIN_USER') }}"
+jenkins_admin_token: "{{ lookup('env', 'JENKINS_ADMIN_TOKEN') }}"
+jenkins_casc_url: 'http://127.0.0.1:{{ jenkins_port }}'
+# Where this controller's JCasC files are: the secrets directory next to the
+# inventory, or ANSIBLE_SECRETS_PATH.
+jenkins_casc_src: "{{ lookup('env', 'ANSIBLE_SECRETS_PATH') | default(inventory_dir | dirname ~ '/secrets', true) }}/jenkins-casc/{{ inventory_hostname }}"
 # plugins:
 #   - 'ldap'
 #   - 'github'
