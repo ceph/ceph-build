@@ -69,6 +69,14 @@ compare_workload() {
             echo "cbt/compare.py failed for ${label}; see Jenkins console." > "$partial"
         fi
     fi
+    # Display-only: humanize units (IOPS in K, latency in ms), add a diff %
+    # column, and rename the radosbench client-proc index (/0 -> /client_1).
+    # compare.py exits 1 when a regression fails, so this must run for both
+    # branches. The zero-test guard above still greps the raw heading. Never
+    # fail the build over formatting.
+    if test -s "$partial"; then
+        python3 "${WORKSPACE}/format-report.py" "$partial" || true
+    fi
     cat "$partial" >> "$report"
     echo >> "$report"
 }
