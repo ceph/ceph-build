@@ -55,8 +55,3 @@
           name: CEPH_BUILD_BRANCH
           default: main
           description: "Use the Jenkinsfile and scripts from this ceph-build branch"
-
-    wrappers:
-      - inject-passwords:
-          global: true
-          mask-password-params: true
