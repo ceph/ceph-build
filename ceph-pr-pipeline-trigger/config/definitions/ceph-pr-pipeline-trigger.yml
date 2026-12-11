@@ -27,7 +27,7 @@
     # with the "pull_request" and "issue_comment" events enabled and
     # content-type application/json.
     #
-    # All policy (org membership, the ci-approved label, comment phrases,
+    # All policy (write permission, the ci-approved label, comment phrases,
     # cancellation of superseded builds) lives in the trigger Jenkinsfile; the
     # webhook filter below only does coarse event selection so we don't spawn
     # a build for every comment on every issue.
