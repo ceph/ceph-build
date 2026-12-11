@@ -713,7 +713,7 @@ def buildCephReleaseRpm(repo_url) {
 }
 
 pipeline {
-  agent any
+  agent { label "built-in" }
   stages {
     stage("source distribution") {
       steps {

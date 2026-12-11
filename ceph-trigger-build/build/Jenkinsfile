@@ -169,7 +169,7 @@ def params_from_branch(initialParams) {
 }
 
 pipeline {
-  agent any
+  agent { label "built-in" }
   stages {
     stage("Prepare parameters") {
       steps {

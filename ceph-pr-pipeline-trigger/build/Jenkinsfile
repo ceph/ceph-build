@@ -267,9 +267,9 @@ def cancelRunningPrBuilds(String pr_number, String new_sha, String new_checks) {
 }
 
 pipeline {
-  // Seconds of curl per event; any free executor will do, and the first
-  // "queued" statuses shouldn't wait for a small-labeled node.
-  agent any
+  // Seconds of curl per event, all of it holding the GitHub token: run on
+  // the controller, never on a builder that runs pull request code.
+  agent { label "built-in" }
   options { skipDefaultCheckout(true) }
   environment {
     GITHUB_STATUS_CREDS = credentials("github-app-ceph-jenkins")

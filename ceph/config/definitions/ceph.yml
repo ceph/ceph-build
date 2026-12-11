@@ -2,6 +2,7 @@
     name: ceph
     description: 'This is the main ceph build task which uses chacra.ceph.com.'
     project-type: multijob
+    node: built-in
     defaults: global
     display-name: 'ceph'
     block-downstream: false

@@ -258,7 +258,7 @@ def finalizePendingStatuses(String state, String description) {
   if (!pending) {
     return
   }
-  node {
+  node("built-in") {
     pending.each { postStatus(it, state, description) }
   }
 }
@@ -922,10 +922,10 @@ pipeline {
     DOCKER_HUB_CREDS = credentials("dgalloway-docker-hub")
   }
   stages {
-    // agent any, not small: this stage is seconds of curl and posts the
-    // early pending statuses, so grab whatever executor frees up first.
+    // Seconds of curl with the GitHub token, and it posts the early pending
+    // statuses: run on the controller.
     stage("prepare") {
-      agent any
+      agent { label "built-in" }
       steps {
         script { doPrepare() }
       }
