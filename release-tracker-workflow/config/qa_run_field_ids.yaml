@@ -1,0 +1,88 @@
+redmine_url: https://tracker.ceph.com
+
+fields:
+  qa_schedule_status:
+    id: null
+    names: [QA Schedule Status]
+
+  teuthology_suites:
+    id: null
+    names: [Teuthology Suites]
+
+  test_plan_source:
+    id: null
+    names: [Test Plan Source]
+
+  suite_list_url:
+    id: null
+    names: [Suite List URL]
+
+  kernel_branch:
+    id: null
+    names: [Kernel Branch]
+
+  suite_machine_type:
+    id: null
+    names: [Suite Machine Type]
+
+  suite_priority:
+    id: null
+    names: [Suite Priority]
+
+  suite_force_priority:
+    id: null
+    names: [Suite Force Priority]
+
+  suite_subset:
+    id: null
+    names: [Suite Subset]
+
+  suite_limit:
+    id: null
+    names: [Suite Limit]
+
+  ceph_sha1:
+    id: null
+    names: [CEPH SHA1]
+
+  wait_for_results:
+    id: null
+    names: [Wait For Results]
+
+  jenkins_build_url:
+    id: null
+    names: [Jenkins Build URL]
+
+  shaman_build:
+    id: 26
+    names: [Shaman Build]
+
+  qa_runs:
+    id: 27
+    names: [QA Runs]
+
+  qa_release:
+    id: 28
+    names: [QA Release]
+
+  git_branch:
+    id: 29
+    names: [Git Branch]
+
+  qa_tags:
+    id: 3
+    names: [Tags, QA Tags]
+
+qa_schedule_status_values:
+  ready: Ready
+  scheduled: Scheduled
+  running: Running
+  complete: Complete
+  failed: Failed
+
+defaults:
+  test_plan_source: explicit
+  suite_name: smoke
+  suite_machine_type: trial
+  suite_priority: 75
+  suite_limit: 1
