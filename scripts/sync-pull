@@ -21,28 +21,34 @@ echo "sync for: $project $release"
 echo "********************************************"
 
 if [[ "$project" == "ceph" ]] ; then
-  # This ugly loop checks all possible DEB combinations to see which repo has the most packages since that's likely the repo you want to sync.
-  current_highest_count=0
+  # Sync every DEB combo that actually has packages, not just the single one
+  # with the most files. The old "highest count wins" logic silently dropped
+  # every other combo's packages from the signed/pushed repo whenever two
+  # codenames' builds genuinely differ in package count (e.g. jammy dropped
+  # in favor of trixie because trixie happened to have more files that run).
+  combos_found=()
   for combo in debian/trixie debian/bookworm ubuntu/jammy ubuntu/noble; do
     combo_count=$(curl -fs https://chacra.ceph.com/r/$project/$release/$sha1/${combo}/flavors/default/pool/main/c/ceph/ | wc -l || /bin/true)
     if [[ ${PIPESTATUS[0]} -eq 22 ]] ; then
       echo "$combo packages not found, skipping"
       continue
     fi
-    if [ $combo_count -gt $current_highest_count ]; then
-      current_highest_count=$combo_count
-      highest_combo=$combo
+    if [ "$combo_count" -gt 0 ]; then
+      echo "Found $combo_count packages in $combo."
+      combos_found+=("$combo")
     fi
   done
-
-  echo "Found the most packages ($current_highest_count) in $highest_combo."
 fi
 
 # Check the the DEB and RPM chacra endpoints to see if the repos are or need updating.
 # This helps prevent packages from getting missed when signing and pushing.
 need_rerun=false
+deb_endpoints=()
+for combo in "${combos_found[@]}"; do
+  deb_endpoints+=("https://chacra.ceph.com/repos/$project/$release/$sha1/$combo")
+done
 for endpoint in https://chacra.ceph.com/repos/$project/$release/$sha1/{centos/9,rocky/10} \
-                https://chacra.ceph.com/repos/$project/$release/$sha1/$highest_combo
+                "${deb_endpoints[@]}"
 do
   chacra_repo_status=$(curl -s -L $endpoint)
   if echo "$chacra_repo_status" | jq empty 2>/dev/null; then
@@ -66,13 +72,15 @@ relver=$release-$version
 mkdir -p /opt/repos/$project/$relver/{debian/jessie,centos/9,rocky/10}
 
 if [[ "$project" == "ceph" ]] ; then
-  # Replace $highest_combo with your own DISTRO/VERSION if you don't want to sync from the repo with the most packages.
-  if [[ -n "$highest_combo" ]] ; then
-    deb_cmd="$CHACRA_SYNC_HOST:$CHACRA_SYNC_REPOS/$project/$release/$sha1/$highest_combo/flavors/default/* /opt/repos/$project/$relver/debian/jessie/"
+  # Sync each combo found above into the shared debian/jessie destination;
+  # filenames already carry the codename suffix (e.g. _jammy_, _noble_), so
+  # all combos land safely in the same directory.
+  for combo in "${combos_found[@]}"; do
+    deb_cmd="$CHACRA_SYNC_HOST:$CHACRA_SYNC_REPOS/$project/$release/$sha1/$combo/flavors/default/* /opt/repos/$project/$relver/debian/jessie/"
     echo $deb_cmd
     echo "--------------------------------------------"
     rsync -Lavh --progress -e "$CHACRA_SYNC_RSH" --exclude '*lockfile*' $deb_cmd
-  fi
+  done
 fi
 
 for el_version in centos/9 rocky/10; do
