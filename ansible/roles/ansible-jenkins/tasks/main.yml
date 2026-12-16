@@ -1,3 +1,8 @@
 ---
+# import_tasks, so that --tags unattended-upgrades reaches the tasks.
+# First, so needrestart is in list-only mode before the role runs apt.
+- import_tasks: unattended-upgrades.yml
+  tags: unattended-upgrades
+
 - include_tasks: jenkins.yml
   tags: jenkins

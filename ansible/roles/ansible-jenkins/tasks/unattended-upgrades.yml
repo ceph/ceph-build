@@ -1,0 +1,70 @@
+---
+# Security updates install by themselves, except the packages in
+# jenkins_unattended_upgrades_blacklist, and needrestart only lists services.
+
+- name: Unattended security updates without service restarts
+  when: jenkins_unattended_upgrades | bool
+  block:
+    - name: Check for needrestart
+      stat:
+        path: /etc/needrestart
+      register: needrestart_dir
+
+    # Without this, apt runs needrestart in a mode that restarts services.
+    - name: Make needrestart list services instead of restarting them
+      copy:
+        dest: /etc/needrestart/conf.d/50-no-auto-restart.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by ceph-build ansible-jenkins role
+          # List services that need a restart; never restart them.
+          $nrconf{restart} = 'l';
+      when: needrestart_dir.stat.exists
+
+    - name: Ship the unattended-upgrades settings and package blacklist
+      template:
+        src: 52unattended-upgrades-local.j2
+        dest: /etc/apt/apt.conf.d/52unattended-upgrades-local
+        owner: root
+        group: root
+        mode: '0644'
+        validate: apt-config -c %s dump
+
+    # A file that sorts later in apt.conf.d can turn the periodic run off.
+    - name: Check that the periodic unattended upgrade is in effect
+      command: apt-config shell enable APT::Periodic::Enable upgrade APT::Periodic::Unattended-Upgrade
+      register: unattended_upgrades_effective
+      changed_when: false
+      failed_when: >-
+        "upgrade='1'" not in unattended_upgrades_effective.stdout
+        or "enable='0'" in unattended_upgrades_effective.stdout
+      when: not ansible_check_mode
+
+    - name: Unmask the apt and unattended-upgrades units
+      systemd:
+        name: "{{ item }}"
+        masked: false
+      loop:
+        - apt-daily.service
+        - apt-daily.timer
+        - apt-daily-upgrade.service
+        - apt-daily-upgrade.timer
+        - unattended-upgrades.service
+
+    - name: Install unattended-upgrades
+      apt:
+        name: unattended-upgrades
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable and start the apt timers
+      systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - apt-daily.timer
+        - apt-daily-upgrade.timer

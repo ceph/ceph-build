@@ -1,0 +1,13 @@
+// {{ ansible_managed }}
+// Security updates install by themselves, except packages whose upgrade
+// restarts, reloads or replaces a running service. Those wait for a window.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::SyslogEnable "true";
+// One Python regex per line, matched from the start of the package name.
+Unattended-Upgrade::Package-Blacklist {
+{% for entry in jenkins_unattended_upgrades_blacklist %}
+    "{{ entry }}";
+{% endfor %}
+};
