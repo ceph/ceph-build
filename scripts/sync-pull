@@ -52,10 +52,14 @@ fi
 # Check the the DEB and RPM chacra endpoints to see if the repos are or need updating.
 # This helps prevent packages from getting missed when signing and pushing.
 need_rerun=false
+version=
 for endpoint in https://chacra.ceph.com/repos/$project/$release/$sha1/{centos/9,rocky/10} \
                 https://chacra.ceph.com/repos/$project/$release/$sha1/$highest_combo
 do
-  if ! chacra_repo_status=$(curl -f -s -L "$endpoint"); then
+  if chacra_repo_status=$(curl -f -s -L "$endpoint"); then
+    # remember the version from the last successful fetch
+    version=$(echo "$chacra_repo_status" | jq -r '.extra.version // empty')
+  else
     echo "status fetch failed, skipping"
     continue
   fi
@@ -68,7 +72,10 @@ done
 relver=$release
 
 # Get numerical version
-version=$(echo $chacra_repo_status | jq -r .extra.version)
+if [[ -z "$version" ]]; then
+  echo "could not determine version from chacra status, refusing to continue"
+  exit 1
+fi
 relver=$release-$version
 mkdir -p /opt/repos/$project/$relver/{debian/jessie,centos/9,rocky/10}
 
