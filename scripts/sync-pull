@@ -24,6 +24,17 @@ if [[ "$project" == "ceph" ]] ; then
   # This ugly loop checks all possible DEB combinations to see which repo has the most packages since that's likely the repo you want to sync.
   current_highest_count=0
   for combo in debian/trixie debian/bookworm ubuntu/jammy ubuntu/noble; do
+    endpoint=https://chacra.ceph.com/repos/$project/$release/$sha1/$combo
+    if ! chacra_repo_status=$(curl -f -s -L "$endpoint"); then
+      echo "status fetch for $combo failed, refusing to continue"
+      exit 1
+    fi
+
+    if echo "$chacra_repo_status" | jq -e '.needs_update or .is_updating' >/dev/null; then
+      echo "Repo is not ready for $combo, refusing to continue"
+      exit 1
+    fi
+
     combo_count=$(curl -fs https://chacra.ceph.com/r/$project/$release/$sha1/${combo}/flavors/default/pool/main/c/ceph/ | wc -l || /bin/true)
     if [[ ${PIPESTATUS[0]} -eq 22 ]] ; then
       echo "$combo packages not found, skipping"
@@ -44,9 +55,8 @@ need_rerun=false
 for endpoint in https://chacra.ceph.com/repos/$project/$release/$sha1/{centos/9,rocky/10} \
                 https://chacra.ceph.com/repos/$project/$release/$sha1/$highest_combo
 do
-  chacra_repo_status=$(curl -s -L $endpoint)
-  if ! echo "$chacra_repo_status" | jq empty 2>/dev/null; then
-    echo "Non-JSON response from $endpoint, skipping"
+  if ! chacra_repo_status=$(curl -f -s -L "$endpoint"); then
+    echo "status fetch failed, skipping"
     continue
   fi
 
