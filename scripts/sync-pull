@@ -45,15 +45,12 @@ for endpoint in https://chacra.ceph.com/repos/$project/$release/$sha1/{centos/9,
                 https://chacra.ceph.com/repos/$project/$release/$sha1/$highest_combo
 do
   chacra_repo_status=$(curl -s -L $endpoint)
-  if echo "$chacra_repo_status" | jq empty 2>/dev/null; then
-    chacra_needs_update=$(echo $chacra_repo_status | jq .needs_update)
-    chacra_is_updating=$(echo $chacra_repo_status  | jq .is_updating)
-  else
+  if ! echo "$chacra_repo_status" | jq empty 2>/dev/null; then
     echo "Non-JSON response from $endpoint, skipping"
     continue
   fi
 
-  if [ "$chacra_needs_update" == "true" ] || [ "$chacra_is_updating" == "true" ]; then
+  if echo "$chacra_repo_status" | jq -e '.needs_update or .is_updating' >/dev/null; then
     need_rerun=true
   fi
 done
