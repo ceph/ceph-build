@@ -349,10 +349,16 @@ def doArtifactsChecksStage() {
   }
 }
 
+// Prefix for update_shaman.sh in cells that build a container: report an
+// empty container_image until the container stage has pushed it.
+def shamanContainerEnv() {
+  return (env.CI_CONTAINER == 'true' && container_distros.contains(env.DIST)) ? "SHAMAN_CONTAINER_IMAGE= " : ""
+}
+
 // Stage 6 (builder container): log into container registries and pull/build/push the ceph-build container image for this matrix cell.
 def doBuilderContainerStage() {
   def os = get_os_info(env.DIST)
-  sh "./scripts/update_shaman.sh started ceph ${os.name} ${os.version_name} ${env.ARCH}"
+  sh "${shamanContainerEnv()}./scripts/update_shaman.sh started ceph ${os.name} ${os.version_name} ${env.ARCH}"
   env.CEPH_BUILDER_IMAGE = "${env.CONTAINER_REPO_HOSTNAME}/${env.CONTAINER_REPO_ORGANIZATION}/ceph-build"
   // Every podman-running sh block exports REGISTRY_AUTH_FILE itself so login
   // and all later pulls (incl. podman build inside build-with-container.py)
@@ -392,7 +398,7 @@ def doBuilderContainerStage() {
 // Stage 7 (build): run the actual package build via build-with-container.py: assemble cmake/sccache/dwz flags per distro+flavor, then extract cephadm.
 def doBuildStage() {
   def os = get_os_info(env.DIST)
-  sh "./scripts/update_shaman.sh started ceph ${os.name} ${os.version_name} ${env.ARCH}"
+  sh "${shamanContainerEnv()}./scripts/update_shaman.sh started ceph ${os.name} ${os.version_name} ${env.ARCH}"
   env.AWS_ACCESS_KEY_ID = env.SCCACHE_BUCKET_CREDS_USR
   env.AWS_SECRET_ACCESS_KEY = env.SCCACHE_BUCKET_CREDS_PSW
   def ceph_builder_tag = "${env.SHA1[0..6]}.${env.BRANCH}.${env.DIST}.${env.ARCH}.${env.FLAVOR}"
@@ -622,7 +628,11 @@ def doContainerStage() {
     if [ "\$PULP_REGISTRY_UPLOAD" == "true" ]; then
       export REMOVE_LOCAL_IMAGES=false
     fi
-    ./scripts/build_container
+    ./scripts/build_container || exit 1
+    # tell shaman which image this cell pushed
+    if [ -s container_image ]; then
+      SHAMAN_CONTAINER_IMAGE="\$(cat container_image)" ./scripts/update_shaman.sh completed ceph ${os.name} ${os.version_name} ${env.ARCH}
+    fi
   """
 }
 
@@ -960,6 +970,7 @@ pipeline {
               expression { env.CI_CONTAINER == 'true' && container_distros.contains(env.DIST) }
             }
             environment {
+              SHAMAN_API_KEY = credentials('shaman-api-key')
               CONTAINER_REPO_CREDS = credentials("${env.JOB_NAME == 'cve-pipeline' ? 'quay-int-ci-robot' : 'quay-ceph-io-ceph-ci'}")
             }
             steps {

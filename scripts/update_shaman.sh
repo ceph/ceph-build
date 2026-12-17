@@ -60,6 +60,13 @@ submit_build_status() {
         log_url="$BUILD_URL/consoleFull"
     fi
 
+    # report on the container only when the caller sets SHAMAN_CONTAINER_IMAGE:
+    # empty until the image is pushed, then its full reference
+    local container_image=""
+    if [ -n "${SHAMAN_CONTAINER_IMAGE+x}" ]; then
+        container_image=$',\n    "container_image":"'"${SHAMAN_CONTAINER_IMAGE}"'"'
+    fi
+
     cat > $WORKSPACE/build_status.json << EOF
 {
     "extra":{
@@ -77,7 +84,7 @@ submit_build_status() {
     "distro_arch":"$distro_arch",
     "ref":"$BRANCH",
     "sha1":"$SHA1",
-    "flavor":"$FLAVOR"
+    "flavor":"$FLAVOR"$container_image
 }
 EOF
 
