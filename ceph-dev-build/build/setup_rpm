@@ -33,6 +33,12 @@ NORMAL_DISTRO=$DISTRO
 NORMAL_DISTRO_VERSION=$RELEASE
 NORMAL_ARCH=$ARCH
 
+# scripts/build_container pushes an image for this build later, so report
+# an empty container_image to shaman until then
+if [[ $CI_CONTAINER == "true" && $DISTRO =~ centos|rocky|alma && "$RELEASE" =~ 8|9|10 ]] ; then
+    export SHAMAN_CONTAINER_IMAGE=""
+fi
+
 # create build status in shaman
 update_build_status "started" "ceph" $NORMAL_DISTRO $NORMAL_DISTRO_VERSION $NORMAL_ARCH
 
