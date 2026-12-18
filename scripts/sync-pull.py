@@ -188,6 +188,15 @@ def chacra_status(what, url):
         raise RepoError(f"chacra repo for {what} is INCOMPLETE: still updating "
                         f"(needs_update={status.get('needs_update')}, is_updating={status.get('is_updating')}); "
                         "re-run once it finishes")
+    extra = status.get("extra")
+    if extra is None:
+        raise RepoError(f"chacra query FAILED for {what}: response has no 'extra' section ({url})")
+    if not isinstance(extra, dict):
+        raise RepoError(f"chacra query FAILED for {what}: unexpected 'extra' ({type(extra).__name__}) from {url}")
+    if "version" not in extra:
+        raise RepoError(f"chacra query FAILED for {what}: 'extra' has no 'version' ({url})")
+    if not isinstance(extra["version"], str) or not extra["version"]:
+        raise RepoError(f"chacra query FAILED for {what}: extra.version is not a non-empty string ({url})")
     return status
 
 
@@ -228,13 +237,16 @@ def main(argv):
         if is_ceph and highest:
             endpoints.append((highest, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{highest}"))
 
-        version = None
-        for what, url in endpoints:
-            found = (chacra_status(what, url).get("extra") or {}).get("version")
-            if found:
-                version = found  # the last response that has a version wins, as in the bash version
-        if not version:
-            raise RepoError(f"chacra query FAILED for {project} {release} {sha1}: no extra.version in any response")
+        if not endpoints:
+            raise RepoError(f"nothing to query in chacra for {project} {release} {sha1}: "
+                            "no EL versions, and no DEB combo (DEB is only synced for ceph)")
+
+        # chacra_status() guarantees each response has a valid extra.version; they must all agree.
+        versions = {what: chacra_status(what, url)["extra"]["version"] for what, url in endpoints}
+        if len(set(versions.values())) != 1:
+            detail = ", ".join(f"{what}={v}" for what, v in versions.items())
+            raise RepoError(f"chacra repos for {project} {release} {sha1} disagree on extra.version: {detail}")
+        version = next(iter(versions.values()))
 
         for el in el_versions:
             check_shaman(project, release, sha1, el)
