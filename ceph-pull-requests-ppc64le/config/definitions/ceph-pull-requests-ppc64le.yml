@@ -103,6 +103,21 @@
             - ctest:
                 pattern: "build/Testing/**/Test.xml"
                 skip-if-no-test-files: true
+
+      # remove the credential files this build left on the builder
+      - postbuildscript:
+          builders:
+            - role: SLAVE
+              build-on:
+                  - SUCCESS
+                  - UNSTABLE
+                  - FAILURE
+                  - NOT_BUILT
+                  - ABORTED
+              build-steps:
+                - shell:
+                    !include-raw-verbatim:
+                      - ../../../scripts/cleanup_credentials.sh
     wrappers:
       - ansicolor
       - credentials-binding:

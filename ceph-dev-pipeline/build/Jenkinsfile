@@ -986,6 +986,10 @@ pipeline {
             sh 'echo failure: $DIST $ARCH $FLAVOR'
           }
           always {
+            // .env carries the sccache bucket keys
+            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+              sh 'rm -f "${WORKSPACE}/.env"; ./scripts/cleanup_credentials.sh'
+            }
             script {
               sh 'hostname'
               sh 'test -r ${WORKSPACE}/cursor && sudo journalctl -k -c $(cat ${WORKSPACE}/cursor)'
