@@ -32,7 +32,7 @@
   ignore_errors: true
 
 - name: create letsencrypt ssl cert
-  command: "certbot certonly --webroot -w /var/www/{{ inventory_hostname }} -d {{ inventory_hostname }} --email {{ letsencrypt_email }} --agree-tos"
+  command: "certbot certonly --webroot -w /var/www/{{ inventory_hostname }} -d {{ inventory_hostname }} --email {{ letsencrypt_email }} --agree-tos {{ letsencrypt_key_args }}"
   when: certbot_renew.rc != 0
 
 - name: insert nginx ssl_certificate paths
