@@ -334,7 +334,8 @@ def checkoutCephPr() {
       # reference clones borrow objects from here; gc may repack but never drop any
       git -C "\$MIRROR" config gc.pruneExpire never
     fi
-    flock -w 900 "\$MIRROR" git -C "\$MIRROR" fetch --prune --no-tags origin || true
+    # -o: don't let the gc that fetch may start in the background hold the lock
+    flock -o -w 900 "\$MIRROR" git -C "\$MIRROR" fetch --prune --no-tags origin || true
 
     # sudo: an aborted windows run can skip its cleanup and leave uid-1000
     # (subuid-owned) files from its vstart container in the tree, which
