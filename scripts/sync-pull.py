@@ -144,34 +144,67 @@ def targets_for_release(release):
     return deb, el
 
 
+class RepoError(Exception):
+    """A chacra or shaman query for an expected distro/version did not yield a complete build."""
+
+
+def fetch(source, what, url, timeout):
+    """GET url; raise RepoError distinguishing 'no matching build' (404) from other failures."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RepoError(f"{source} has NO MATCHING BUILD for {what}: {url} returned 404")
+        raise RepoError(f"{source} query FAILED for {what}: {url} returned HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise RepoError(f"{source} query FAILED for {what}: could not reach {url}: {exc}")
+
+
 def pick_deb_combo(project, release, sha1, deb_combos):
-    """Pick the DEB distro whose chacra pool has the most packages (ceph only)."""
+    """Pick the DEB distro whose chacra pool has the most packages (ceph only).
+
+    Every expected combo must have packages in chacra, else RepoError.
+    """
     best_count, best = 0, None
     for combo in deb_combos:
         url = (f"https://chacra.ceph.com/r/{project}/{release}/{sha1}/{combo}"
                "/flavors/default/pool/main/c/ceph/")
-        body = http_get(url, CHACRA_TIMEOUT)
-        if body is None:
-            print(f"{combo} packages not found, skipping")
-            continue
-        count = len(body.splitlines())
+        count = len(fetch("chacra", combo, url, CHACRA_TIMEOUT).splitlines())
+        if count == 0:
+            raise RepoError(f"chacra has NO MATCHING BUILD for {combo}: empty package listing at {url}")
         if count > best_count:
             best_count, best = count, combo
     print(f"Found the most packages ({best_count}) in {best}.")
     return best
 
 
-def chacra_status(url):
-    return as_json(http_get(url, CHACRA_TIMEOUT))
+def chacra_status(what, url):
+    """Return the chacra repo status dict; RepoError if missing, unreadable, or still updating."""
+    status = as_json(fetch("chacra", what, url, CHACRA_TIMEOUT))
+    if not isinstance(status, dict):
+        raise RepoError(f"chacra query FAILED for {what}: non-JSON response from {url}")
+    if status.get("needs_update") is True or status.get("is_updating") is True:
+        raise RepoError(f"chacra repo for {what} is INCOMPLETE: still updating "
+                        f"(needs_update={status.get('needs_update')}, is_updating={status.get('is_updating')}); "
+                        "re-run once it finishes")
+    return status
 
 
-def shaman_statuses(project, release, sha1, el):
-    """Return the list of flavor statuses, or None if shaman could not be read."""
+def check_shaman(project, release, sha1, el):
+    """Raise RepoError unless shaman has exactly one complete ("ready") default-flavor repo for EL."""
     url = f"https://shaman.ceph.com/api/repos/{project}/{release}/{sha1}/{el}/flavors/default/"
-    data = as_json(http_get(url, SHAMAN_TIMEOUT))
+    data = as_json(fetch("shaman", el, url, SHAMAN_TIMEOUT))
     if not isinstance(data, list):
-        return None
-    return [entry["status"] for entry in data if isinstance(entry, dict) and entry.get("status")]
+        raise RepoError(f"shaman query FAILED for {el}: non-JSON-list response from {url}")
+    entries = [e for e in data if isinstance(e, dict)]
+    if not entries:
+        raise RepoError(f"shaman has NO MATCHING BUILD for {el} ({project} {release} {sha1}): "
+                        f"empty result from {url}")
+    statuses = [e.get("status") or "unknown" for e in entries]
+    if statuses != ["ready"]:
+        raise RepoError(f"shaman repo for {el} is INCOMPLETE ({project} {release} {sha1}): "
+                        f"status {' '.join(statuses)}, expected exactly one 'ready'")
 
 
 def main(argv):
@@ -186,28 +219,27 @@ def main(argv):
     deb_combos, el_versions = targets_for_release(release)
 
     is_ceph = project == "ceph"
-    highest = pick_deb_combo(project, release, sha1, deb_combos) if is_ceph and deb_combos else None
 
-    # Check the DEB and RPM chacra endpoints; they report whether a repo is still being built or updated.
-    endpoints = [f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{el}" for el in el_versions]
-    if is_ceph and highest:
-        endpoints.append(f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{highest}")
+    # All chacra and shaman queries happen before anything is synced; any problem is fatal.
+    try:
+        highest = pick_deb_combo(project, release, sha1, deb_combos) if is_ceph and deb_combos else None
 
-    need_rerun = False
-    version = None
-    for url in endpoints:
-        status = chacra_status(url)
-        if status is None:
-            print(f"Non-JSON response from {url}, skipping")
-            continue
-        if status.get("needs_update") is True or status.get("is_updating") is True:
-            need_rerun = True
-        found = (status.get("extra") or {}).get("version")
-        if found:
-            version = found  # the last JSON response that has a version wins, as in the bash version
+        endpoints = [(el, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{el}") for el in el_versions]
+        if is_ceph and highest:
+            endpoints.append((highest, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{highest}"))
 
-    if not version:
-        print(f"Could not read extra.version from chacra for {project} {release} {sha1}", file=sys.stderr)
+        version = None
+        for what, url in endpoints:
+            found = (chacra_status(what, url).get("extra") or {}).get("version")
+            if found:
+                version = found  # the last response that has a version wins, as in the bash version
+        if not version:
+            raise RepoError(f"chacra query FAILED for {project} {release} {sha1}: no extra.version in any response")
+
+        for el in el_versions:
+            check_shaman(project, release, sha1, el)
+    except RepoError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     relver = f"{release}-{version}"
@@ -222,28 +254,13 @@ def main(argv):
 
     for el in el_versions:
         print("-" * 44)
-        statuses = shaman_statuses(project, release, sha1, el)
-        # Mirrors the bash check: ready only when shaman lists exactly one flavor and it is "ready".
-        if statuses == ["ready"]:
-            rsync(f"{CHACRA_SYNC_HOST}:{CHACRA_SYNC_REPOS}/{project}/{release}/{sha1}/{el}/flavors/default/",
-                  dest_root / el)
-        else:
-            shown = " ".join(statuses) if statuses else "unknown"
-            print(f"Shaman repo for {el} is not ready (status: {shown}). Skipping.")
+        rsync(f"{CHACRA_SYNC_HOST}:{CHACRA_SYNC_REPOS}/{project}/{release}/{sha1}/{el}/flavors/default/",
+              dest_root / el)
 
     if is_ceph:
         run(["ssh", "signer@download.ceph.com",
              f"/home/signer/bin/get-tarballs.sh {release} {sha1} {version}"])
 
-    if need_rerun:
-        print()
-        print("*" * 44)
-        print()
-        print("At least one of the Chacra repos synced was ")
-        print("  still updating before the rsync started.")
-        print("       You should re-run this script!")
-        print()
-        print("*" * 44)
     return 0
 
 
