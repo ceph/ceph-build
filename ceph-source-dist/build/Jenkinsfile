@@ -47,6 +47,8 @@ pipeline {
                   $class: 'CloneOption',
                   shallow: true,
                   depth: 100,
+                  // No reference repo: release tarballs must not read a
+                  // cache that PR jobs on the same builder can write.
                   timeout: 90
                 ]
               ]

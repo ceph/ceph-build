@@ -97,6 +97,9 @@
     # secrets_path itself from group_vars -- is what makes that possible.
     secrets_path: "{{ lookup('env', 'ANSIBLE_SECRETS_PATH') | default(default_secrets_path | default('/etc/ansible/secrets'), true) }}"
     java_version: 'java-21'
+    # ceph.git mirror that jobs clone against with --reference.  Jobs hardcode
+    # this path, and ceph-pr-pipeline creates it there itself when missing.
+    ceph_reference_repo: "/home/{{ jenkins_user }}/ceph-mirror.git"
 
   tasks:
     # The Jenkins label is how jobs pick builders, so it must never advertise libvirt on a
@@ -1155,6 +1158,46 @@
         name: github.com
         path: '/etc/ssh/ssh_known_hosts'
         key: "{{ github_host_key }}"
+
+    ## CEPH REFERENCE REPO TASKS
+    # Heads and tags only: all of refs/pull/* would be immense.
+    - name: Ceph reference repo Tasks
+      block:
+        - name: Create the ceph.git reference repo
+          shell: |
+            set -e
+            git init --bare {{ ceph_reference_repo }}
+            git -C {{ ceph_reference_repo }} remote add origin https://github.com/ceph/ceph.git
+          args:
+            creates: "{{ ceph_reference_repo }}/HEAD"
+          become_user: "{{ jenkins_user }}"
+
+        # Reference clones borrow objects from here, so gc may repack but
+        # must never drop any.
+        - name: Configure the ceph.git reference repo
+          command: "git -C {{ ceph_reference_repo }} config {{ item.key }} {{ item.value }}"
+          with_items:
+            - { key: 'remote.origin.fetch', value: '+refs/heads/*:refs/heads/*' }
+            - { key: 'gc.pruneExpire', value: 'never' }
+            - { key: 'gc.auto', value: '6700' }
+          changed_when: false
+          become_user: "{{ jenkins_user }}"
+
+        - name: Fetch the ceph.git reference repo
+          command: "flock -o -w 900 {{ ceph_reference_repo }} git -C {{ ceph_reference_repo }} fetch --quiet --prune --tags origin"
+          changed_when: false
+          become_user: "{{ jenkins_user }}"
+
+        # flock: ceph-pr-pipeline fetches into the same repo on every run.
+        # -o keeps the background gc that fetch may start from holding the lock.
+        - name: Create ceph.git reference repo update cronjob
+          cron:
+            name: "Update the ceph.git reference repo"
+            user: "{{ jenkins_user }}"
+            minute: "{{ 60 | random(seed=inventory_hostname) }}"
+            job: "flock -o -n {{ ceph_reference_repo }} git -C {{ ceph_reference_repo }} fetch --quiet --prune --tags origin"
+      when: permanent|bool
+      tags: reference-repo
 
     ## LIBVIRT SERVICE TASKS
     - name: start libvirt services
