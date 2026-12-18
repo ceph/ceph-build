@@ -16,9 +16,9 @@ Layout
         setup-pre.sh              # packages, pre-wipe
         prepare-workloads.py      # classic vs crimson YAML + SeaStore device pick
         prepare-workloads-*.sh    # embed the .py into the agent workspace
-        setup-post.sh             # venv, github check in_progress
+        setup-post.sh             # venv
         run-cbt                   # one CBT archive run (env: SRC_DIR, WORKLOAD, ...)
-        compare                   # compare.py + github check completed
+        compare                   # compare.py, writes report.md
         cleanup                   # postbuild wipe
         reboot                    # failure/abort reboot
       README.rst
@@ -66,6 +66,10 @@ On a ``ceph/ceph`` pull request, comment (required; case-insensitive)::
 
     jenkins test classic perf
     jenkins test crimson perf
+
+The comment reaches ``ceph-perf-<flavor>-trigger`` (``pr-job-trigger/``), which
+checks the commenter's permission, starts the job and posts the GitHub check
+from ``report.md``; the job itself holds no GitHub credentials.
 
 Builds are comment-only (``only-trigger-phrase: true``). You do **not** need the
 ``performance`` label — just post the comment above (one flavor per comment).
