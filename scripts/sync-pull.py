@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.9"
-# dependencies = []
-# ///
+#!/usr/bin/env python3
 """Sync one built ceph-build project/release/sha1 from chacra and shaman into /opt/repos.
 
 Python replacement for the bash scripts/sync-pull. Usage:
@@ -19,8 +15,7 @@ Environment overrides:
     CHACRA_SYNC_REPOS         default /data/repos
     OS_RECOMMENDATIONS_URL    URL or local path of the .rst file
 
-Only the standard library is used; the uv header is so `uv run --script` works
-on a host that has uv. A plain `python3 sync-pull ...` also works.
+Only the standard library is used (Python 3.9 or later).
 """
 
 import json
