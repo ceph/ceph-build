@@ -3,7 +3,10 @@
 
 Python replacement for the bash scripts/sync-pull. Usage:
 
-    sync-pull PROJECT RELEASE SHA1
+    sync-pull [--output-dir DIR] PROJECT RELEASE SHA1
+
+With --output-dir set to anything but the default (/opt/repos), this is test
+mode: the get-tarballs.sh step on download.ceph.com is skipped.
 
 The DEB combos and EL versions to look for come from the "Platforms" table in
 ceph's doc/start/os-recommendations.rst, column RELEASE, cells A/Ae/C.
@@ -18,6 +21,7 @@ Environment overrides:
 Only the standard library is used (Python 3.9 or later).
 """
 
+import argparse
 import json
 import os
 import re
@@ -34,8 +38,7 @@ OS_RECOMMENDATIONS_URL = os.environ.get(
     "https://raw.githubusercontent.com/ceph/ceph/refs/heads/main/doc/start/os-recommendations.rst",
 )
 RSYNC_SSH = "ssh -o StrictHostKeyChecking=accept-new"
-#REPO_ROOT = Path("/opt/repos")
-REPO_ROOT = Path("./repos")
+REPO_ROOT = Path("/opt/repos")
 
 # Used only when the platform table is unreadable or has no column for the release.
 DEFAULT_DEB_COMBOS = ["debian/trixie", "debian/bookworm", "ubuntu/jammy", "ubuntu/noble"]
@@ -55,7 +58,6 @@ EL_NAME = re.compile(r"(CentOS|Rocky) (\d+)$")
 CHACRA_TIMEOUT = 30
 SHAMAN_TIMEOUT = 10
 
-USAGE = "Usage: sync-pull PROJECT RELEASE SHA1"
 
 
 def http_get(url, timeout):
@@ -77,14 +79,46 @@ def as_json(text):
         return None
 
 
-def run(cmd):
-    """Echo and run a command, aborting the script if it fails."""
-    print(" ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True)
+def run(cmd, quiet=False):
+    """Run a command, aborting the script if it fails. If quiet, capture stdout and show it only on failure."""
+    if not quiet:
+        print(" ".join(cmd), flush=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE if quiet else None, text=True)
+    if proc.returncode:
+        if quiet and proc.stdout:
+            print(proc.stdout, file=sys.stderr)
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return proc.stdout
 
 
 def rsync(src, dest):
-    run(["rsync", "-Lavh", "--progress", "-e", RSYNC_SSH, "--exclude", "*lockfile*", src, str(dest) + "/"])
+    """Quietly rsync src into dest; return the number of files actually transferred."""
+    out = run(["rsync", "-La", "--stats", "-e", RSYNC_SSH, "--exclude", "*lockfile*", src, str(dest) + "/"],
+              quiet=True)
+    m = re.search(r"Number of regular files transferred: ([\d,]+)", out)
+    return int(m.group(1).replace(",", "")) if m else 0
+
+
+def count_packages(root):
+    """Return (package count, total bytes) of the .rpm/.deb files under root."""
+    pkgs = [f for pattern in ("*.rpm", "*.deb") for f in root.rglob(pattern)]
+    return len(pkgs), sum(f.stat().st_size for f in pkgs)
+
+
+def human(nbytes):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if nbytes < 1024 or unit == "GiB":
+            return f"{nbytes:.0f} {unit}" if unit == "B" else f"{nbytes:.1f} {unit}"
+        nbytes /= 1024
+
+
+def sync_target(label, src, dest):
+    """Rsync one target, report it immediately, and return its summary line."""
+    new = rsync(src, dest)
+    count, size = count_packages(dest)
+    line = f"{label}: {count} packages ({human(size)}), {new} files updated"
+    print(line, flush=True)
+    return line
 
 
 def parse_platforms(text):
@@ -217,13 +251,19 @@ def check_shaman(project, release, sha1, el):
 
 
 def main(argv):
-    if len(argv) != 3:
-        print(USAGE, file=sys.stderr)
-        return 2
-    project, release, sha1 = argv
+    parser = argparse.ArgumentParser(prog="sync-pull", description="Sync a built project/release/sha1 from chacra and shaman.")
+    parser.add_argument("--output-dir", type=Path, metavar="DIR", default=REPO_ROOT,
+                        help="sync under DIR (default: %(default)s); any other value is test mode, "
+                             "which also skips get-tarballs.sh")
+    parser.add_argument("project")
+    parser.add_argument("release")
+    parser.add_argument("sha1")
+    args = parser.parse_args(argv)
+    project, release, sha1 = args.project, args.release, args.sha1
+    repo_root = args.output_dir
+    test_mode = repo_root != REPO_ROOT
 
-    print(f"sync for: {project} {release}")
-    print("*" * 44)
+    print(f"sync for: {project} {release} {sha1}")
 
     deb_combos, el_versions = targets_for_release(release)
 
@@ -255,23 +295,31 @@ def main(argv):
         return 1
 
     relver = f"{release}-{version}"
-    dest_root = REPO_ROOT / project / relver
+    dest_root = repo_root / project / relver
     for sub in ["debian/jessie", *el_versions]:
         (dest_root / sub).mkdir(parents=True, exist_ok=True)
 
+    base = f"{CHACRA_SYNC_HOST}:{CHACRA_SYNC_REPOS}/{project}/{release}/{sha1}"
+    lines = []
     if is_ceph and highest:
         # Trailing slash copies the directory's contents (the bash version used "/*").
-        rsync(f"{CHACRA_SYNC_HOST}:{CHACRA_SYNC_REPOS}/{project}/{release}/{sha1}/{highest}/flavors/default/",
-              dest_root / "debian/jessie")
-
+        lines.append(sync_target(f"DEB {highest} -> debian/jessie", f"{base}/{highest}/flavors/default/",
+                                 dest_root / "debian/jessie"))
     for el in el_versions:
-        print("-" * 44)
-        rsync(f"{CHACRA_SYNC_HOST}:{CHACRA_SYNC_REPOS}/{project}/{release}/{sha1}/{el}/flavors/default/",
-              dest_root / el)
+        lines.append(sync_target(f"RPM {el}", f"{base}/{el}/flavors/default/", dest_root / el))
 
-    if is_ceph:
-        run(["ssh", "signer@download.ceph.com",
-             f"/home/signer/bin/get-tarballs.sh {release} {sha1} {version}"])
+    if is_ceph and test_mode:
+        lines.append("tarballs: skipped (test mode)")
+    elif is_ceph:
+        run(["ssh", "signer@download.ceph.com", f"/home/signer/bin/get-tarballs.sh {release} {sha1} {version}"],
+            quiet=True)
+        lines.append("tarballs: get-tarballs.sh OK on download.ceph.com")
+
+    print()
+    print(f"SUMMARY: {project} {release} {sha1[:12]} (version {version}) synced OK")
+    print(f"  destination: {dest_root}")
+    for line in lines:
+        print(f"  {line}")
 
     return 0
 
