@@ -10,8 +10,8 @@ mode: the get-tarballs.sh step on download.ceph.com is skipped.
 
 The DEB combos and EL versions to look for come from the "Platforms" table in
 ceph's doc/start/os-recommendations.rst, column RELEASE, cells A/Ae/C.
-If that table can't be read, or has no column for RELEASE, the built-in
-defaults are used.
+If that table can't be fetched or understood, the script fails, unless
+--use-default-platforms is given, in which case the built-in defaults are used.
 
 Environment overrides:
     CHACRA_SYNC_HOST          default syncuser@chacra-sync.front.sepia.ceph.com
@@ -40,7 +40,7 @@ OS_RECOMMENDATIONS_URL = os.environ.get(
 RSYNC_SSH = "ssh -o StrictHostKeyChecking=accept-new"
 REPO_ROOT = Path("/opt/repos")
 
-# Used only when the platform table is unreadable or has no column for the release.
+# Used only with --use-default-platforms, when the platform table can't be used.
 DEFAULT_DEB_COMBOS = ["debian/trixie", "debian/bookworm", "ubuntu/jammy", "ubuntu/noble"]
 DEFAULT_EL_VERSIONS = ["centos/9", "rocky/10"]
 
@@ -121,12 +121,22 @@ def sync_target(label, src, dest):
     return line
 
 
+class PlatformTableError(Exception):
+    """The platform table could not be fetched, found, or understood."""
+
+
+KNOWN_CODES = "ACDH"  # A/Ae/C = built; D = client-only, H = container host only (other table)
+
+
 def parse_platforms(text):
     """Map release codename (e.g. 'squid') -> list of (distro, code) from the first table under Platforms."""
+    lines = text.splitlines()
+    if "Platforms" not in lines:
+        raise PlatformTableError("document has no 'Platforms' section (document format changed?)")
     in_section = False
     header = None  # column index -> release codename
     support = {}
-    for line in text.splitlines():
+    for line in lines:
         if line == "Platforms":
             in_section = True
             continue
@@ -144,27 +154,43 @@ def parse_platforms(text):
             code = cells[i] if i < len(cells) else ""
             if code:
                 support.setdefault(codename, []).append((cells[0], code))
+    if header is None:
+        raise PlatformTableError("'Platforms' section has no table with a 'Distribution' header row")
+    if not support:
+        raise PlatformTableError("'Platforms' table has a header but no distro rows")
     return support
 
 
 def load_platform_table():
-    """Return the .rst text from OS_RECOMMENDATIONS_URL (URL or local path), or None."""
+    """Return the .rst text from OS_RECOMMENDATIONS_URL (URL or local path); PlatformTableError on failure."""
     if os.path.exists(OS_RECOMMENDATIONS_URL):
-        return Path(OS_RECOMMENDATIONS_URL).read_text(encoding="utf-8")
-    return http_get(OS_RECOMMENDATIONS_URL, CHACRA_TIMEOUT)
+        try:
+            return Path(OS_RECOMMENDATIONS_URL).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PlatformTableError(f"could not read local file {OS_RECOMMENDATIONS_URL}: {exc}")
+    try:
+        with urllib.request.urlopen(OS_RECOMMENDATIONS_URL, timeout=CHACRA_TIMEOUT) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        raise PlatformTableError(f"could not fetch {OS_RECOMMENDATIONS_URL} "
+                                 f"returned HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise PlatformTableError(f"cannot reach {OS_RECOMMENDATIONS_URL}: {exc}")
 
 
-def targets_for_release(release):
-    """Return (deb_combos, el_versions) for RELEASE from the platform table, or the defaults."""
-    text = load_platform_table()
-    rows = parse_platforms(text).get(release.lower()) if text is not None else None
+def table_targets(release):
+    """Return (deb_combos, el_versions) for RELEASE from the platform table; PlatformTableError on any problem."""
+    support = parse_platforms(load_platform_table())
+    rows = support.get(release.lower())
     if rows is None:
-        print(f"No platform table column for {release}; using built-in defaults.")
-        return DEFAULT_DEB_COMBOS, DEFAULT_EL_VERSIONS
-
+        raise PlatformTableError(f"no column for release '{release}' "
+                                 f"(columns: {', '.join(sorted(support))})")
     deb, el = [], []
     for distro, code in rows:
-        if code[0] not in "AC":  # D = client-only, H = container host only (other table)
+        if code[0] not in KNOWN_CODES:
+            raise PlatformTableError(f"unexpected code '{code}' for '{distro}' in the {release} column "
+                                     f"(known: {', '.join(KNOWN_CODES)})")
+        if code[0] not in "AC":
             continue
         if distro in DEB_CHACRA_PATHS:
             deb.append(DEB_CHACRA_PATHS[distro])
@@ -173,7 +199,22 @@ def targets_for_release(release):
         if m:
             el.append(f"{m.group(1).lower()}/{m.group(2)}")
             continue
-        print(f"Warning: no chacra path for '{distro}' in the platform table; skipping it.")
+        raise PlatformTableError(f"no chacra path known for '{distro}' (code '{code}', release {release}); "
+                                 "add it to DEB_CHACRA_PATHS or EL_NAME")
+    if not deb and not el:
+        raise PlatformTableError(f"no built distros listed for {release}")
+    return deb, el
+
+
+def targets_for_release(release, use_defaults=False):
+    """Return (deb_combos, el_versions) for RELEASE. Table problems are fatal unless use_defaults."""
+    try:
+        deb, el = table_targets(release)
+    except PlatformTableError as exc:
+        if not use_defaults:
+            raise PlatformTableError(f"{exc} (use --use-default-platforms to fall back to built-in defaults)")
+        print(f"Warning: {exc}; using built-in defaults.")
+        return DEFAULT_DEB_COMBOS, DEFAULT_EL_VERSIONS
     print(f"Platform table for {release}: DEB {', '.join(deb) or 'none'}; EL {', '.join(el) or 'none'}.")
     return deb, el
 
@@ -255,6 +296,9 @@ def main(argv):
     parser.add_argument("--output-dir", type=Path, metavar="DIR", default=REPO_ROOT,
                         help="sync under DIR (default: %(default)s); any other value is test mode, "
                              "which also skips get-tarballs.sh")
+    parser.add_argument("--use-default-platforms", action="store_true",
+                        help="if the platform table can't be fetched or parsed, fall back to the built-in "
+                             "distro list (with a warning) instead of failing")
     parser.add_argument("project")
     parser.add_argument("release")
     parser.add_argument("sha1")
@@ -265,7 +309,11 @@ def main(argv):
 
     print(f"sync for: {project} {release} {sha1}")
 
-    deb_combos, el_versions = targets_for_release(release)
+    try:
+        deb_combos, el_versions = targets_for_release(release, args.use_default_platforms)
+    except PlatformTableError as exc:
+        print(f"ERROR: platform table: {exc}", file=sys.stderr)
+        return 1
 
     is_ceph = project == "ceph"
 
