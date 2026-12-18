@@ -239,10 +239,15 @@ def fetch(source, what, url, timeout):
 def pick_deb_combo(project, release, sha1, deb_combos):
     """Pick the DEB distro whose chacra pool has the most packages (ceph only).
 
-    Every expected combo must have packages in chacra, else RepoError.
+    Every expected combo must be a complete chacra repo (not updating) with packages,
+    else RepoError; this is checked before picking, so a combo that is still being
+    built can't lose the contest and be silently skipped.
+    Returns (best combo, {combo: extra.version}).
     """
-    best_count, best = 0, None
+    best_count, best, versions = 0, None, {}
     for combo in deb_combos:
+        repo_url = f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{combo}"
+        versions[combo] = chacra_status(combo, repo_url)["extra"]["version"]
         url = (f"https://chacra.ceph.com/r/{project}/{release}/{sha1}/{combo}"
                "/flavors/default/pool/main/c/ceph/")
         count = len(fetch("chacra", combo, url, CHACRA_TIMEOUT).splitlines())
@@ -251,7 +256,7 @@ def pick_deb_combo(project, release, sha1, deb_combos):
         if count > best_count:
             best_count, best = count, combo
     print(f"Found the most packages ({best_count}) in {best}.")
-    return best
+    return best, versions
 
 
 def chacra_status(what, url):
@@ -319,18 +324,18 @@ def main(argv):
 
     # All chacra and shaman queries happen before anything is synced; any problem is fatal.
     try:
-        highest = pick_deb_combo(project, release, sha1, deb_combos) if is_ceph and deb_combos else None
+        highest, versions = None, {}
+        if is_ceph and deb_combos:
+            highest, versions = pick_deb_combo(project, release, sha1, deb_combos)
 
         endpoints = [(el, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{el}") for el in el_versions]
-        if is_ceph and highest:
-            endpoints.append((highest, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{highest}"))
 
-        if not endpoints:
+        if not endpoints and not versions:
             raise RepoError(f"nothing to query in chacra for {project} {release} {sha1}: "
                             "no EL versions, and no DEB combo (DEB is only synced for ceph)")
 
         # chacra_status() guarantees each response has a valid extra.version; they must all agree.
-        versions = {what: chacra_status(what, url)["extra"]["version"] for what, url in endpoints}
+        versions.update({what: chacra_status(what, url)["extra"]["version"] for what, url in endpoints})
         if len(set(versions.values())) != 1:
             detail = ", ".join(f"{what}={v}" for what, v in versions.items())
             raise RepoError(f"chacra repos for {project} {release} {sha1} disagree on extra.version: {detail}")
