@@ -47,6 +47,8 @@ pipeline {
                   $class: 'CloneOption',
                   shallow: true,
                   depth: 100,
+                  // per-builder ceph.git mirror (builder.yml); skipped if missing
+                  reference: '/home/jenkins-build/ceph-mirror.git',
                   timeout: 90
                 ]
               ]

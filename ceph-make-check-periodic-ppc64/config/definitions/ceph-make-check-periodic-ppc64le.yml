@@ -30,6 +30,7 @@
     scm:
     - git:
         url: https://github.com/ceph/ceph.git
+        reference-repo: /home/jenkins-build/ceph-mirror.git
         name: origin
         branches:
           - ${{PullID}}

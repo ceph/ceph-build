@@ -331,8 +331,8 @@ def checkoutCephPr() {
       git init --bare "\$MIRROR"
       git -C "\$MIRROR" remote add origin ${ceph_repo}
       git -C "\$MIRROR" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
-      # reference clones borrow objects from here; never let gc drop any
-      git -C "\$MIRROR" config gc.auto 0
+      # reference clones borrow objects from here; gc may repack but never drop any
+      git -C "\$MIRROR" config gc.pruneExpire never
     fi
     flock -w 900 "\$MIRROR" git -C "\$MIRROR" fetch --prune --no-tags origin || true
 

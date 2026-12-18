@@ -19,14 +19,16 @@ def checkoutCeph() {
       ]],
       extensions: [
         [$class: 'RelativeTargetDirectory', relativeTargetDir: 'ceph'],
+        // reference: per-builder ceph.git mirror (builder.yml); skipped if missing
         [$class: 'CloneOption', shallow: true, noTags: true, honorRefspec: true,
-         timeout: 20],
+         reference: '/home/jenkins-build/ceph-mirror.git', timeout: 20],
       ],
     )
   } else {
     sh """#!/bin/bash -ex
       rm -rf ceph
-      git clone --depth 1 --no-tags -b "${params.CEPH_BRANCH}" https://github.com/ceph/ceph.git ceph
+      git clone --depth 1 --no-tags --reference-if-able /home/jenkins-build/ceph-mirror.git \\
+          -b "${params.CEPH_BRANCH}" https://github.com/ceph/ceph.git ceph
     """
   }
 }

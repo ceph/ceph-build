@@ -48,6 +48,7 @@
     scm:
       - git:
           url: https://github.com/ceph/ceph.git
+          reference-repo: /home/jenkins-build/ceph-mirror.git
           branches:
             - '{ceph_branch}'
           browser: auto
