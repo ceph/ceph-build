@@ -17,7 +17,7 @@ pipeline {
     }
     parameters {
         string(name: 'PULPITO_BASE', defaultValue: 'https://pulpito.ceph.com', description: 'Pulpito base URL.')
-        string(name: 'AGENT_LABEL', defaultValue: 'teuthology', description: 'Jenkins agent label.')
+        string(name: 'AGENT_LABEL', defaultValue: 'lab-automation', description: 'Jenkins agent label.')
         string(name: 'CEPH_BUILD_BRANCH', defaultValue: 'main', description: 'ceph-build branch for this job SCM.')
         string(name: 'CEPH_BRANCH', defaultValue: 'main', description: 'Ceph branch.')
         string(name: 'CEPH_REPO', defaultValue: 'https://github.com/ceph/ceph.git', description: 'Ceph git URL.')
