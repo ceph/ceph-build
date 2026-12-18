@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+#
+# Give this build its own ssh key for the Windows client VM.
+#
+# The VM image only trusts the CI key (CEPH_WIN_CI_KEY).  Sourced right
+# after setup_libvirt_windows_vm, while that key is still bound, this
+# generates a key pair for the build, authorizes it on the VM, switches
+# SSH_KEY to it and writes $LIBVIRT_DIR/windows-vm.env.  Later steps source
+# that file instead of setup_libvirt + setup_libvirt_windows_vm, so the
+# steps that run a pull request's code hold a key that dies with the VM.
+set -o errexit
+set -o pipefail
+
+if [[ -z $LIBVIRT_DIR ]]; then echo "ERROR: The env variable LIBVIRT_DIR is not set"; exit 1; fi
+if [[ -z $WINDOWS_VM_IP ]]; then echo "ERROR: The WINDOWS_VM_IP env variable is not set"; exit 1; fi
+
+BUILD_SSH_KEY="$LIBVIRT_DIR/build_ssh_key"
+rm -f "$BUILD_SSH_KEY" "$BUILD_SSH_KEY.pub"
+ssh-keygen -q -t ed25519 -N '' -C "${BUILD_TAG:-ceph-windows-build}" -f "$BUILD_SSH_KEY"
+
+# A script file, not an inline command: what ssh hands the VM is parsed by
+# its default shell first, and the append needs a subexpression.
+AUTHORIZE_SCRIPT="$WORKSPACE/ceph-build/scripts/ceph-windows/authorize-build-key.ps1"
+SSH_USER=$WINDOWS_SSH_USER SSH_ADDRESS=$WINDOWS_VM_IP scp_upload "$BUILD_SSH_KEY.pub" /build_ssh_key.pub
+SSH_USER=$WINDOWS_SSH_USER SSH_ADDRESS=$WINDOWS_VM_IP scp_upload "$AUTHORIZE_SCRIPT" /authorize-build-key.ps1
+SSH_USER=$WINDOWS_SSH_USER SSH_ADDRESS=$WINDOWS_VM_IP ssh_exec powershell.exe -File /authorize-build-key.ps1
+
+export SSH_KEY="$BUILD_SSH_KEY"
+SSH_USER=$WINDOWS_SSH_USER SSH_ADDRESS=$WINDOWS_VM_IP ssh_exec hostname
+
+{
+    printf 'export LIBVIRT_DIR=%q\n' "$LIBVIRT_DIR"
+    printf 'export SSH_KEY=%q\n' "$SSH_KEY"
+    printf 'export SSH_KNOWN_HOSTS_FILE=%q\n' "$SSH_KNOWN_HOSTS_FILE"
+    printf 'export WINDOWS_VM_NAME=%q\n' "$WINDOWS_VM_NAME"
+    printf 'export WINDOWS_VM_IP=%q\n' "$WINDOWS_VM_IP"
+    printf 'export WINDOWS_SSH_USER=%q\n' "$WINDOWS_SSH_USER"
+} > "$LIBVIRT_DIR/windows-vm.env"

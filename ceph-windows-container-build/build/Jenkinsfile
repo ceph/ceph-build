@@ -40,7 +40,6 @@ pipeline {
   }
   environment {
     TERM = "xterm"
-    DOCKER_HUB_CREDS = credentials("dgalloway-docker-hub")
   }
   stages {
     stage("checkout") {
@@ -55,9 +54,11 @@ pipeline {
     stage("build ceph windows") {
       steps {
         sh "./ceph-build/scripts/setup_container_runtime.sh"
+        // No Docker Hub login: this job can build a PR, and the base
+        // image comes through the lab's proxy cache.
         sh """#!/bin/bash -ex
-          export DOCKER_HUB_USERNAME="\$DOCKER_HUB_CREDS_USR"
-          export DOCKER_HUB_PASSWORD="\$DOCKER_HUB_CREDS_PSW"
+          source ./ceph-build/scripts/docker_mirror.sh
+          docker_mirror_setup
           export NUM_WORKERS="${params.NUM_WORKERS}"
           bash ./ceph-build/scripts/ceph-windows/win32_build_container
         """
