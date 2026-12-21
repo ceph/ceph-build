@@ -37,13 +37,17 @@ The ``ceph-perf`` project generates two freestyle jobs:
 - ``ceph-perf-crimson`` — ``crimson-osd`` via ``run-cbt.sh``, workloads from
   ``src/test/crimson/cbt/radosbench_4K_{read,write}.yaml``. **Always SeaStore**
   (never CyanStore), configured as a **multi-shard, 3x-replicated** cluster
-  (3 OSDs × ``--crimson-smp 2`` = 6 Seastar reactors total, ``--memory 8G`` per
-  OSD so each reactor keeps a 4 GiB heap and Crimson's default 2 GiB
-  ``seastore_cachepin_size_pershard``, and explicit CBT pool ``replication: 3``
+  (3 OSDs × ``--crimson-smp 4`` = 12 Seastar reactors total, ``--memory 8G`` per
+  OSD held fixed — not scaled with the reactor count — so each reactor has ~2 GiB.
+  ``seastore_cachepin_size_pershard`` is set to 1 GiB: the default 2 GiB pin is
+  per reactor and comes out of that heap, so the default would fill all 8 GiB
+  and a warm cache can OOM the OSD. 1 GiB/reactor is the same half-heap ratio as
+  upstream's single-shard ``--memory 4G`` with the default 2 GiB pin), and
+  explicit CBT pool ``replication: 3``
   → ``size=3, min_size=2``). Prefers the **3 largest** unmounted NVMes when
   present (pilot node ``o02``, see https://tracker.ceph.com/issues/78071 — so
   three 7.3T drives, never OS ``sda`` / small mounted disks). If fewer than 3
-  spare NVMes exist, creates three 64GiB sparse images (~32GiB per reactor
+  spare NVMes exist, creates three 128GiB sparse images (~32GiB per reactor
   shard) under ``$WORKSPACE/seastore-imgs/`` and attaches them with ``losetup``
   (vstart requires writable **block** devices — plain ``.img`` files are
   rejected).
@@ -84,8 +88,10 @@ What the job does
    makes ``cluster.pool_profiles.*.replication: 3`` explicit for CBT's
    ``mkpool`` (``vstart.sh`` already defaults ``OSD=3`` pools to ``size=3,
    min_size=2``, whereas CBT ignores string ``'replicated'``) and lengthens
-   ``write_time`` from 3s to 30s so the measured write phase is not a 3-second
-   burst. It also adds a short-term **warm-up** ``prefill_time`` (>= the
+   ``write_time`` from 3s to 120s (2 minutes) so the measured write phase is long
+   enough for stable numbers rather than a short burst. It also raises crimson
+   ``concurrent_procs`` to 4 (to match ``--crimson-smp 4``; ``concurrent_ops``
+   stays 16). It also adds a short-term **warm-up** ``prefill_time`` (>= the
    measured window, min 30s) across classic write, crimson read, and crimson
    write so the measured phase does not run on a cold/unallocated cluster:
    radosbench has no dedicated warm-up phase, and a cold/absent prefill adds
@@ -172,33 +178,49 @@ What each workload runs
 
 **Crimson — 4K random read** (``radosbench_4K_read.yaml``):
 
-- 3 OSDs × ``--crimson-smp 2`` (``--memory 8G`` per OSD) on SeaStore, explicit
+- 3 OSDs × ``--crimson-smp 4`` (``--memory 8G`` per OSD,
+  ``seastore_cachepin_size_pershard`` 1 GiB) on SeaStore, explicit
   replica-3 pool (128 PGs).
 - Warm-up prefill write (30s, widened from upstream 3s) then random 4K read
-  (30s), ``concurrent_ops: 16``, two concurrent client processes (CBT compares
+  (30s), ``concurrent_ops: 16``, four concurrent client processes (CBT compares
   both ``prefill/`` and ``rand/``).
 
 **Crimson — 4K write** (``radosbench_4K_write.yaml``):
 
-- Warm-up prefill write (30s) then measured 4K write (30s, widened from
+- Warm-up prefill write (120s) then measured 4K write (120s / 2 min, widened from
   upstream 3s), same multi-shard replica-3 SeaStore cluster shape (CBT compares
   both ``prefill/`` and ``write/``).
 
 Pass / fail rules
 ~~~~~~~~~~~~~~~~~
 
-Jenkins workspace copies use ~**10%** near-tolerance (wider than the 5% baked into
-the crimson CBT YAML upstream) to reduce single-shot false positives::
+The check **gates on IOPS only**, with a ~**10%** near-tolerance (wider than the
+5% baked into the crimson CBT YAML upstream) to reduce single-shot false
+positives. At a fixed ``concurrent_ops``, average latency ``== concurrent_ops /
+IOPS`` and bandwidth ``== IOPS * op_size``, so ``bandwidth`` and ``latency_avg``
+carry the *same* signal as IOPS and must not count as independent failures. They
+(and ``iops_stddev``) stay in the report for trend visibility via an
+always-accept rule, so only ``iops_avg`` can fail::
 
-    bandwidth:        (or (greater) (near 0.10))
-    iops_avg:         (or (greater) (near 0.10))
-    latency_avg:      (or (less) (near 0.10))
-    iops_stddev:      (or (less) (near 2.00))
+    iops_avg:         (or (greater) (near 0.10))      # gates
+    bandwidth:        (or (greater) (or (less) (near 0.0)))   # always accept (display only)
+    latency_avg:      (or (greater) (or (less) (near 0.0)))   # always accept (display only)
+    iops_stddev:      (or (greater) (or (less) (near 0.0)))   # always accept (display only)
+
+Gating on *tail* latency (what we would actually want alongside IOPS) would need
+a new metric in ``cbt``; cbt is intentionally left unmodified, and average
+latency is redundant with IOPS so it is not a useful substitute to gate on.
 
 ``cpu_cycles_per_op`` is intentionally **not** injected: classic/perf-basic uses
 collectl (not perf), and on these nodes ``perf_event_paranoid>=1`` leaves that
 metric as ``None``. CBT ``compare.py`` then crashes with ``TypeError: float(None)``
 while walking ``acceptable``.
+
+The posted report is then humanized by ``build/format-report.py`` (display only,
+run on the saved ``report-*.md`` for both a pass and a regression): IOPS in
+thousands (``K``), latency in ``ms``,
+a ``diff`` column (``+7%`` / ``-2%``), and the radosbench client-proc index
+rewritten (``/0`` → ``/client_1``). This does not touch ``cbt``.
 
 Jenkins console log order (easy to misread)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
