@@ -3,6 +3,8 @@
 set -ex
 PS4="\$(date --rfc-3339=seconds) + "
 
+rm -f ${WORKSPACE}/container_image
+
 # XXX perhaps use job parameters instead of literals; then
 # later stages can also use them to compare etc.
 # build container image that supports building crimson-osd
@@ -59,5 +61,16 @@ if [[ $CI_CONTAINER == "true" && $DISTRO =~ centos|rocky|alma && "$RELEASE" =~ 8
         "rocky:10")                   FROM_IMAGE=docker.io/rockylinux/rockylinux:10 ;;
         *)                            echo "Don't know requested FROM image ${from_image_spec}"; exit 1 ;;
     esac
-    FROM_IMAGE=${FROM_IMAGE} CEPH_SHA1=${SHA1} ./build.sh
+    # build.sh chooses the tags, so read the sha1 tag it pushed from its trace
+    set -o pipefail
+    FROM_IMAGE=${FROM_IMAGE} CEPH_SHA1=${SHA1} ./build.sh 2>&1 | tee ${WORKSPACE}/build_container.log
+    set +o pipefail
+    pushed=$(grep -oE "push ${CONTAINER_REPO_HOSTNAME}/${CONTAINER_REPO_ORGANIZATION}/${CONTAINER_REPO:-ceph}:${SHA1}[^ ]*" ${WORKSPACE}/build_container.log | tail -1)
+    if [[ -n "$pushed" ]]; then
+        # for the shaman status POST that follows
+        export SHAMAN_CONTAINER_IMAGE=${pushed#push }
+        echo "${SHAMAN_CONTAINER_IMAGE}" > ${WORKSPACE}/container_image
+    else
+        echo "WARNING: could not tell which image build.sh pushed; not reporting it to shaman"
+    fi
 fi
