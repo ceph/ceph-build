@@ -49,13 +49,32 @@ DEBS = ["debian/bookworm", "ubuntu/jammy"]
 ELS = ["centos/9", "rocky/10"]
 
 
+BUILDS = f"https://shaman.ceph.com/api/builds/{PROJECT}/{RELEASE}/{SHA1}/"
+ARCHS = ["x86_64", "arm64"]
+# target -> (distro_version, distro_codename) as shaman reports them
+SHAMAN_NAMES = {"debian/bookworm": (None, "bookworm"), "debian/trixie": (None, "trixie"),
+                "ubuntu/jammy": ("22.04", "jammy"), "ubuntu/noble": ("24.04", "noble"),
+                "centos/9": ("9", None), "rocky/10": ("10", None)}
+
+
+def build(target, arch, state="completed", flavor="default", started="2026-12-18 17:00:00.000000"):
+    version, codename = SHAMAN_NAMES[target]
+    return {"distro": target.split("/")[0], "distro_version": version, "distro_codename": codename,
+            "distro_arch": arch, "flavor": flavor, "status": state, "started": started}
+
+
+def builds(targets=None, archs=ARCHS):
+    return [build(t, a) for t in (DEBS + ELS if targets is None else targets) for a in archs]
+
+
 def pool_url(combo, project=PROJECT):
     return (f"https://chacra.ceph.com/r/{project}/{RELEASE}/{SHA1}/{combo}"
             "/flavors/default/pool/main/c/ceph/")
 
 
 def status(version=VERSION, **kw):
-    d = {"needs_update": False, "is_updating": False, "extra": {"version": version}}
+    d = {"needs_update": False, "is_updating": False, "archs": ["source", "arm64", "x86_64"],
+         "extra": {"version": version}}
     d.update(kw)
     return json.dumps(d)
 
@@ -95,7 +114,8 @@ class Net:
 
 
 def good_routes(debs=DEBS, els=ELS, project=PROJECT):
-    routes = {sp.OS_RECOMMENDATIONS_URL: TABLE}
+    routes = {sp.OS_RECOMMENDATIONS_URL: TABLE,
+              BUILDS.replace(f"/{PROJECT}/", f"/{project}/"): json.dumps(builds(debs + els))}
     for i, d in enumerate(debs):
         routes[pool_url(d, project)] = "\n".join(f"pkg{n}.deb" for n in range(3 + i))
     for el in els:
@@ -167,6 +187,8 @@ class HappyPath(Base):
     def test_non_ceph_skips_deb(self):
         routes = good_routes(project="other")
         routes = {k.replace("/ceph/", "/other/") if "/repos/" in k else k: v for k, v in routes.items()}
+        # DEB is not synced for other projects, so its builds must not be required either.
+        routes[BUILDS.replace("/ceph/", "/other/")] = json.dumps(builds(ELS))
         routes = {k: v for k, v in routes.items() if "/pool/" not in k}
         routes.update({f"https://chacra.ceph.com/repos/other/{RELEASE}/{SHA1}/{el}": status() for el in ELS})
         routes.update({f"https://shaman.ceph.com/api/repos/other/{RELEASE}/{SHA1}/{el}/flavors/default/":
@@ -226,7 +248,7 @@ class PickDebCombo(Base):
     def pick(self, routes):
         with mock.patch.object(sp.urllib.request, "urlopen", Net(routes)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            return sp.pick_deb_combo(PROJECT, RELEASE, SHA1, DEBS)
+            return sp.pick_deb_combo(PROJECT, RELEASE, SHA1, {d: ARCHS for d in DEBS})
 
     def test_picks_largest_and_returns_versions(self):
         self.assertEqual(self.pick(good_routes()),
@@ -244,6 +266,12 @@ class PickDebCombo(Base):
         r = good_routes()
         r[f"{CHACRA}/debian/bookworm"] = status(needs_update=True)
         with self.assertRaisesRegex(sp.RepoError, "debian/bookworm is INCOMPLETE"):
+            self.pick(r)
+
+    def test_combo_missing_arch(self):
+        r = good_routes()
+        r[f"{CHACRA}/ubuntu/jammy"] = status(archs=["x86_64"])
+        with self.assertRaisesRegex(sp.RepoError, "ubuntu/jammy is INCOMPLETE: missing arch arm64"):
             self.pick(r)
 
     def test_updating_combo_that_would_otherwise_win(self):
@@ -317,6 +345,50 @@ class ChacraStatusFailures(Base):
         r = good_routes()
         r[self.URL] = json.dumps({"extra": {"version": 19}})
         self.assertFails(r, "non-empty string")
+
+    def test_missing_arm64(self):
+        r = good_routes()
+        r[self.URL] = status(archs=["source", "x86_64"])
+        self.assertFails(r, "centos/9 is INCOMPLETE", "missing arch arm64", "has: source, x86_64")
+
+    def test_missing_x86_64(self):
+        r = good_routes()
+        r[self.URL] = status(archs=["source", "arm64"])
+        self.assertFails(r, "INCOMPLETE", "missing arch x86_64")
+
+    def test_only_source(self):
+        r = good_routes()
+        r[self.URL] = status(archs=["source"])
+        self.assertFails(r, "INCOMPLETE", "missing arch x86_64, arm64")
+
+    def test_no_archs_field(self):
+        r = good_routes()
+        r[self.URL] = json.dumps({"needs_update": False, "is_updating": False, "extra": {"version": VERSION}})
+        self.assertFails(r, "no 'archs' list")
+
+    def test_archs_not_list(self):
+        r = good_routes()
+        r[self.URL] = status(archs="x86_64 arm64")
+        self.assertFails(r, "no 'archs' list")
+
+    def test_deb_missing_arch(self):
+        # Even a DEB combo that loses the "most packages" contest must have every arch.
+        r = good_routes()
+        r[f"{CHACRA}/debian/bookworm"] = status(archs=["x86_64"])
+        self.assertFails(r, "debian/bookworm is INCOMPLETE", "missing arch arm64")
+
+    def test_archs_option_narrows_requirement(self):
+        r = good_routes()
+        for target in DEBS + ELS:
+            r[f"{CHACRA}/{target}"] = status(archs=["source", "x86_64"])
+        rc, out, err, _ = self.run_main(r, argv=["--archs", "x86_64"])
+        self.assertEqual(rc, 0, err)
+
+    def test_archs_option_adds_requirement(self):
+        # Shaman says riscv64 was built, but the chacra repos don't have it.
+        r = good_routes()
+        r[BUILDS] = json.dumps(builds(archs=["x86_64", "riscv64"]))
+        self.assertFails(r, "INCOMPLETE", "missing arch riscv64", argv=["--archs", "x86_64,riscv64"])
 
     def test_deb_endpoint_failure(self):
         r = good_routes()
@@ -403,6 +475,200 @@ class ShamanFailures(Base):
         r = good_routes()
         r[f"{SHAMAN}/rocky/10/flavors/default/"] = json.dumps([{"status": "failed"}])
         self.assertFails(r, "rocky/10", "failed")
+
+
+class ShamanBuilds(Base):
+    """Shaman's per-arch build records are the authority on whether every arch finished."""
+
+    def fails(self, records, *needles, **kw):
+        r = good_routes()
+        r[BUILDS] = records if isinstance(records, (int, Exception, str)) else json.dumps(records)
+        return self.assertFails(r, *needles, **kw)
+
+    def replace(self, target, arch, *new):
+        return [b for b in builds() if (b["distro"], b["distro_arch"]) != (target.split("/")[0], arch)
+                or target.split("/")[1] not in (b["distro_version"], b["distro_codename"])] + list(new)
+
+    def test_404(self):
+        self.fails(404, "shaman has NO MATCHING BUILD", "404")
+
+    def test_500(self):
+        self.fails(500, "shaman query FAILED", "HTTP 500")
+
+    def test_unreachable(self):
+        self.fails(socket.timeout("timed out"), "shaman query FAILED", "could not reach")
+
+    def test_not_json(self):
+        self.fails("<html>", "non-JSON-list")
+
+    def test_json_not_list(self):
+        self.fails({"status": "completed"}, "non-JSON-list")
+
+    def test_empty_list(self):
+        # What shaman really returns for an unknown sha1.
+        self.fails([], "NO MATCHING BUILD", "no default-flavor builds")
+
+    def test_only_other_flavors(self):
+        self.fails([build(t, a, flavor="debug") for t in DEBS + ELS for a in ARCHS],
+                   "NO MATCHING BUILD", "no default-flavor builds")
+
+    def test_arch_never_built(self):
+        self.fails(self.replace("centos/9", "arm64"), "INCOMPLETE", "centos/9 arm64: no build")
+
+    def test_arch_still_building(self):
+        self.fails(self.replace("rocky/10", "arm64", build("rocky/10", "arm64", "started")),
+                   "INCOMPLETE", "rocky/10 arm64: started")
+
+    def test_arch_failed(self):
+        self.fails(self.replace("centos/9", "x86_64", build("centos/9", "x86_64", "failed")),
+                   "INCOMPLETE", "centos/9 x86_64: failed")
+
+    def test_missing_status(self):
+        b = build("centos/9", "arm64")
+        del b["status"]
+        self.fails(self.replace("centos/9", "arm64", b), "centos/9 arm64: unknown")
+
+    def test_deb_matched_by_codename(self):
+        # Debian has no distro_version in shaman; Ubuntu's is a number. Both must match by codename.
+        self.fails(self.replace("debian/bookworm", "arm64", build("debian/bookworm", "arm64", "started")),
+                   "debian/bookworm arm64: started")
+        self.fails(self.replace("ubuntu/jammy", "arm64"), "ubuntu/jammy arm64: no build")
+
+    def test_losing_deb_combo_still_required(self):
+        self.fails(self.replace("debian/bookworm", "x86_64"), "debian/bookworm x86_64: no build")
+
+    def test_all_problems_reported(self):
+        recs = self.replace("centos/9", "arm64")
+        recs = [b for b in recs if not (b["distro"] == "rocky" and b["distro_arch"] == "arm64")]
+        recs.append(build("rocky/10", "arm64", "failed"))
+        self.fails(recs, "centos/9 arm64: no build", "rocky/10 arm64: failed")
+
+    def test_debug_flavor_does_not_count(self):
+        self.fails(self.replace("centos/9", "arm64", build("centos/9", "arm64", flavor="debug")),
+                   "centos/9 arm64: no build")
+
+    def test_failed_debug_flavor_ignored(self):
+        r = good_routes()
+        r[BUILDS] = json.dumps(builds() + [build("centos/9", "x86_64", "failed", flavor="debug")])
+        self.assertEqual(self.run_main(r)[0], 0)
+
+    def test_rebuild_latest_wins(self):
+        old_fail = build("centos/9", "arm64", "failed", started="2026-12-17 09:00:00.000000")
+        r = good_routes()
+        r[BUILDS] = json.dumps([old_fail] + builds())
+        self.assertEqual(self.run_main(r)[0], 0)
+
+    def test_rebuild_latest_failed(self):
+        new_fail = build("centos/9", "arm64", "failed", started="2026-12-19 09:00:00.000000")
+        self.fails(builds() + [new_fail], "centos/9 arm64: failed")
+
+    def test_archs_option(self):
+        # x86_64-only build: fine with --archs x86_64, incomplete by default.
+        r = good_routes()
+        r[BUILDS] = json.dumps(builds(archs=["x86_64"]))
+        self.assertFails(dict(r), "INCOMPLETE", "centos/9 arm64: no build")
+        for target in DEBS + ELS:
+            r[f"{CHACRA}/{target}"] = status(archs=["source", "x86_64"])
+        self.assertEqual(self.run_main(r, argv=["--archs", "x86_64"])[0], 0)
+
+    def test_checked_before_chacra(self):
+        r = good_routes()
+        r[BUILDS] = json.dumps(self.replace("centos/9", "arm64"))
+        _, _, _, net = self.run_main(r)
+        self.assertEqual([u for u in net.requested if "chacra" in u], [])
+
+
+class ExpectedBuilds(Base):
+    """--builds names the expected distro/version/arch builds exactly (a non-full matrix)."""
+
+    # arm64 is built for EL only; debian/bookworm isn't expected at all.
+    SPEC = "ubuntu/jammy/x86_64,centos/9/x86_64,centos/9/arm64,rocky/10/x86_64,rocky/10/arm64"
+
+    def routes(self):
+        """What a finished build of exactly SPEC looks like; no platform table, no bookworm."""
+        r = good_routes()
+        del r[sp.OS_RECOMMENDATIONS_URL], r[f"{CHACRA}/debian/bookworm"], r[pool_url("debian/bookworm")]
+        r[BUILDS] = json.dumps([build("ubuntu/jammy", "x86_64")] + builds(ELS))
+        r[f"{CHACRA}/ubuntu/jammy"] = status(archs=["x86_64"])
+        return r
+
+    def usage_error(self, *argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            sp.main([*argv, PROJECT, RELEASE, SHA1])
+        self.assertEqual(cm.exception.code, 2)
+        return err.getvalue()
+
+    def test_partial_matrix_succeeds(self):
+        rc, out, err, net = self.run_main(self.routes(), argv=["--builds", self.SPEC])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(sp.OS_RECOMMENDATIONS_URL, net.requested)
+        self.assertFalse(any("bookworm" in u for u in net.requested))
+        self.assertIn("ubuntu/jammy (x86_64); centos/9 (x86_64, arm64); rocky/10 (x86_64, arm64)", out)
+        self.assertEqual(len(self.rsyncs), 3)
+
+    def test_same_build_fails_as_full_matrix(self):
+        # Without --builds the whole matrix is assumed, so the same build is incomplete.
+        r = self.routes()
+        r[sp.OS_RECOMMENDATIONS_URL] = TABLE
+        self.assertFails(r, "INCOMPLETE", "ubuntu/jammy arm64: no build", "debian/bookworm x86_64: no build")
+
+    def test_repeated_option(self):
+        argv = [a for spec in self.SPEC.split(",") for a in ("--builds", spec)]
+        self.assertEqual(self.run_main(self.routes(), argv=argv)[0], 0)
+
+    def test_expected_build_missing_in_shaman(self):
+        r = self.routes()
+        r[BUILDS] = json.dumps([b for b in json.loads(r[BUILDS])
+                                if (b["distro"], b["distro_arch"]) != ("rocky", "arm64")])
+        self.assertFails(r, "INCOMPLETE", "rocky/10 arm64: no build", argv=["--builds", self.SPEC])
+
+    def test_expected_arch_missing_in_chacra(self):
+        r = self.routes()
+        r[f"{CHACRA}/rocky/10"] = status(archs=["source", "x86_64"])
+        self.assertFails(r, "rocky/10 is INCOMPLETE", "missing arch arm64", "want: x86_64, arm64",
+                         argv=["--builds", self.SPEC])
+
+    def test_per_distro_archs_used_for_chacra(self):
+        # jammy is x86_64-only in chacra, which is fine because only x86_64 is expected for it.
+        r = self.routes()
+        self.assertEqual(json.loads(r[f"{CHACRA}/ubuntu/jammy"])["archs"], ["x86_64"])
+        self.assertEqual(self.run_main(r, argv=["--builds", self.SPEC])[0], 0)
+
+    def test_el_only(self):
+        r = {k: v for k, v in self.routes().items() if "jammy" not in k}
+        rc, out, err, net = self.run_main(r, argv=["--builds", "centos/9/x86_64,centos/9/arm64,rocky/10/x86_64,rocky/10/arm64"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.rsyncs), 2)
+
+    def test_parse_builds(self):
+        self.assertEqual(sp.parse_builds(["debian/bookworm/x86_64, centos/9/arm64", "centos/9/x86_64,"]),
+                         ({"debian/bookworm": ["x86_64"]}, {"centos/9": ["arm64", "x86_64"]}))
+
+    def test_malformed(self):
+        for bad in ("centos/9", "centos/9/arm64/extra", "centos//arm64", "x86_64"):
+            self.assertIn("DISTRO/VERSION/ARCH", self.usage_error("--builds", bad))
+
+    def test_unknown_distro(self):
+        self.assertIn("unknown distro 'fedora'", self.usage_error("--builds", "fedora/41/x86_64"))
+
+    def test_duplicate(self):
+        self.assertIn("more than once", self.usage_error("--builds", "centos/9/arm64,centos/9/arm64"))
+
+    def test_empty(self):
+        self.assertIn("no builds named", self.usage_error("--builds", ","))
+
+    def test_conflicts_with_archs(self):
+        self.assertIn("can't be combined", self.usage_error("--builds", self.SPEC, "--archs", "x86_64"))
+
+    def test_conflicts_with_default_platforms(self):
+        self.assertIn("can't be combined", self.usage_error("--builds", self.SPEC, "--use-default-platforms"))
+
+    def test_deb_rejected_for_other_project(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            sp.main(["--builds", self.SPEC, "other", RELEASE, SHA1])
+        self.assertIn("only synced for ceph", err.getvalue())
 
 
 class PlatformTable(Base):

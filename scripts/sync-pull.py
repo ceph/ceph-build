@@ -3,7 +3,8 @@
 
 Python replacement for the bash scripts/sync-pull. Usage:
 
-    sync-pull [--output-dir DIR] PROJECT RELEASE SHA1
+    sync-pull [--output-dir DIR] [--archs ARCH,...] PROJECT RELEASE SHA1
+    sync-pull [--output-dir DIR] --builds DISTRO/VERSION/ARCH,... PROJECT RELEASE SHA1
 
 With --output-dir set to anything but the default (/opt/repos), this is test
 mode: the get-tarballs.sh step on download.ceph.com is skipped.
@@ -12,6 +13,21 @@ The DEB combos and EL versions to look for come from the "Platforms" table in
 ceph's doc/start/os-recommendations.rst, column RELEASE, cells A/Ae/C.
 If that table can't be fetched or understood, the script fails, unless
 --use-default-platforms is given, in which case the built-in defaults are used.
+
+Each arch is built and pushed to chacra separately, so a repo can look finished
+while an arch is still missing. Shaman's per-arch build records are the authority:
+every expected build must have a "completed" default-flavor record there. As
+corroboration, each chacra repo must also list all of its expected archs. Anything
+else is treated as an incomplete build.
+
+By default the expected builds are the full matrix: every distro from the table,
+times every one of --archs (default x86_64,arm64). When the matrix isn't full
+(an arch built for only some distros), name the expected builds exactly with
+--builds, e.g.
+
+    --builds centos/9/x86_64,centos/9/arm64,rocky/10/x86_64,ubuntu/noble/x86_64
+
+That list then replaces both the platform table (which is not fetched) and --archs.
 
 Environment overrides:
     CHACRA_SYNC_HOST          default syncuser@chacra-sync.front.sepia.ceph.com
@@ -43,6 +59,15 @@ REPO_ROOT = Path("/opt/repos")
 # Used only with --use-default-platforms, when the platform table can't be used.
 DEFAULT_DEB_COMBOS = ["debian/trixie", "debian/bookworm", "ubuntu/jammy", "ubuntu/noble"]
 DEFAULT_EL_VERSIONS = ["centos/9", "rocky/10"]
+
+# Architectures that must be built for every distro before the build counts as complete
+# (each arch is built and uploaded separately): shaman must have a completed build for
+# each, and every chacra repo must list each in "archs". Override with --archs.
+DEFAULT_ARCHS = ["x86_64", "arm64"]
+
+# How a --builds distro is synced: DEB (best combo -> debian/jessie, ceph only) or EL.
+DEB_DISTROS = ("debian", "ubuntu")
+EL_DISTROS = ("centos", "rocky")
 
 # Table distro name -> chacra path. Debian and Ubuntu paths need codenames, which the
 # table doesn't carry, so they're listed here. Add a row when a new release appears.
@@ -219,6 +244,32 @@ def targets_for_release(release, use_defaults=False):
     return deb, el
 
 
+def parse_builds(specs):
+    """Parse --builds values into ({deb combo: [archs]}, {el version: [archs]}); ValueError if malformed."""
+    deb, el = {}, {}
+    for spec in (s.strip() for value in specs for s in value.split(",")):
+        if not spec:
+            continue
+        parts = spec.split("/")
+        if len(parts) != 3 or not all(parts):
+            raise ValueError(f"'{spec}' is not DISTRO/VERSION/ARCH (e.g. centos/9/arm64, ubuntu/noble/x86_64)")
+        distro, ver, arch = parts
+        if distro in DEB_DISTROS:
+            group = deb
+        elif distro in EL_DISTROS:
+            group = el
+        else:
+            raise ValueError(f"'{spec}': unknown distro '{distro}' "
+                             f"(known: {', '.join(DEB_DISTROS + EL_DISTROS)})")
+        archs = group.setdefault(f"{distro}/{ver}", [])
+        if arch in archs:
+            raise ValueError(f"'{spec}' is listed more than once")
+        archs.append(arch)
+    if not deb and not el:
+        raise ValueError("no builds named")
+    return deb, el
+
+
 class RepoError(Exception):
     """A chacra or shaman query for an expected distro/version did not yield a complete build."""
 
@@ -236,18 +287,19 @@ def fetch(source, what, url, timeout):
         raise RepoError(f"{source} query FAILED for {what}: could not reach {url}: {exc}")
 
 
-def pick_deb_combo(project, release, sha1, deb_combos):
+def pick_deb_combo(project, release, sha1, deb):
     """Pick the DEB distro whose chacra pool has the most packages (ceph only).
 
-    Every expected combo must be a complete chacra repo (not updating) with packages,
+    DEB maps each expected combo to its expected archs.
+    Every expected combo must be a complete chacra repo (not updating, all archs) with packages,
     else RepoError; this is checked before picking, so a combo that is still being
     built can't lose the contest and be silently skipped.
     Returns (best combo, {combo: extra.version}).
     """
     best_count, best, versions = 0, None, {}
-    for combo in deb_combos:
+    for combo, archs in deb.items():
         repo_url = f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{combo}"
-        versions[combo] = chacra_status(combo, repo_url)["extra"]["version"]
+        versions[combo] = chacra_status(combo, repo_url, archs)["extra"]["version"]
         url = (f"https://chacra.ceph.com/r/{project}/{release}/{sha1}/{combo}"
                "/flavors/default/pool/main/c/ceph/")
         count = len(fetch("chacra", combo, url, CHACRA_TIMEOUT).splitlines())
@@ -259,8 +311,8 @@ def pick_deb_combo(project, release, sha1, deb_combos):
     return best, versions
 
 
-def chacra_status(what, url):
-    """Return the chacra repo status dict; RepoError if missing, unreadable, or still updating."""
+def chacra_status(what, url, archs=DEFAULT_ARCHS):
+    """Return the chacra repo status dict; RepoError if missing, unreadable, still updating, or lacking an arch."""
     status = as_json(fetch("chacra", what, url, CHACRA_TIMEOUT))
     if not isinstance(status, dict):
         raise RepoError(f"chacra query FAILED for {what}: non-JSON response from {url}")
@@ -277,6 +329,15 @@ def chacra_status(what, url):
         raise RepoError(f"chacra query FAILED for {what}: 'extra' has no 'version' ({url})")
     if not isinstance(extra["version"], str) or not extra["version"]:
         raise RepoError(f"chacra query FAILED for {what}: extra.version is not a non-empty string ({url})")
+    # Each arch uploads separately; the repo is only complete once all of them have landed.
+    have = status.get("archs")
+    if not isinstance(have, list):
+        raise RepoError(f"chacra query FAILED for {what}: response has no 'archs' list ({url})")
+    missing = [a for a in archs if a not in have]
+    if missing:
+        raise RepoError(f"chacra repo for {what} is INCOMPLETE: missing arch {', '.join(missing)} "
+                        f"(has: {', '.join(map(str, have)) or 'none'}; want: {', '.join(archs)}); "
+                        "re-run once all arches have finished building")
     return status
 
 
@@ -296,6 +357,45 @@ def check_shaman(project, release, sha1, el):
                         f"status {' '.join(statuses)}, expected exactly one 'ready'")
 
 
+def check_shaman_builds(project, release, sha1, expected):
+    """Raise RepoError unless shaman has a completed default-flavor build for every expected build.
+
+    EXPECTED maps each target (distro/codename or distro/version) to its expected archs.
+
+    This is the authority on whether each arch finished building: shaman keeps one record
+    per distro/arch/flavor build, with a status the build job itself reports. All problems
+    are reported together.
+    """
+    url = f"https://shaman.ceph.com/api/builds/{project}/{release}/{sha1}/"
+    data = as_json(fetch("shaman", "builds", url, SHAMAN_TIMEOUT))
+    if not isinstance(data, list):
+        raise RepoError(f"shaman query FAILED for builds: non-JSON-list response from {url}")
+    builds = [b for b in data if isinstance(b, dict) and b.get("flavor") == "default"]
+    if not builds:
+        raise RepoError(f"shaman has NO MATCHING BUILD for {project} {release} {sha1}: "
+                        f"no default-flavor builds listed at {url}")
+    problems = []
+    for target, archs in expected.items():
+        # TARGET is distro/codename for DEB and distro/version for EL; shaman keeps those in
+        # separate fields (and has no version at all for Debian), so accept a match on either.
+        distro, _, ver = target.partition("/")
+        for arch in archs:
+            matches = [b for b in builds
+                       if b.get("distro") == distro and b.get("distro_arch") == arch
+                       and ver in (b.get("distro_codename"), b.get("distro_version"))]
+            if not matches:
+                problems.append(f"{target} {arch}: no build")
+                continue
+            # A rebuild leaves more than one record; only the most recent one counts.
+            latest = max(matches, key=lambda b: str(b.get("started") or b.get("modified") or ""))
+            state = latest.get("status") or "unknown"
+            if state != "completed":
+                problems.append(f"{target} {arch}: {state}")
+    if problems:
+        raise RepoError(f"shaman builds for {project} {release} {sha1} are INCOMPLETE "
+                        f"(every expected build must be 'completed'): {'; '.join(problems)}")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="sync-pull", description="Sync a built project/release/sha1 from chacra and shaman.")
     parser.add_argument("--output-dir", type=Path, metavar="DIR", default=REPO_ROOT,
@@ -304,6 +404,14 @@ def main(argv):
     parser.add_argument("--use-default-platforms", action="store_true",
                         help="if the platform table can't be fetched or parsed, fall back to the built-in "
                              "distro list (with a warning) instead of failing")
+    parser.add_argument("--archs", metavar="ARCH[,ARCH...]",
+                        help="architectures that must be built for every distro in the platform table: each "
+                             f"needs a completed shaman build and must be present in the chacra repo "
+                             f"(default: {','.join(DEFAULT_ARCHS)})")
+    parser.add_argument("--builds", metavar="DISTRO/VERSION/ARCH[,...]", action="append",
+                        help="the exact builds to expect, e.g. centos/9/arm64,ubuntu/noble/x86_64 (VERSION is "
+                             "the codename for debian/ubuntu); may be repeated. Use when not every distro is "
+                             "built for every arch. Replaces the platform table and --archs")
     parser.add_argument("project")
     parser.add_argument("release")
     parser.add_argument("sha1")
@@ -311,31 +419,55 @@ def main(argv):
     project, release, sha1 = args.project, args.release, args.sha1
     repo_root = args.output_dir
     test_mode = repo_root != REPO_ROOT
-
-    print(f"sync for: {project} {release} {sha1}")
-
-    try:
-        deb_combos, el_versions = targets_for_release(release, args.use_default_platforms)
-    except PlatformTableError as exc:
-        print(f"ERROR: platform table: {exc}", file=sys.stderr)
-        return 1
-
     is_ceph = project == "ceph"
+
+    # deb / el: target -> the archs expected for it. Either named exactly with --builds,
+    # or the full matrix of platform-table distros x --archs.
+    if args.builds:
+        if args.archs is not None or args.use_default_platforms:
+            parser.error("--builds names the expected builds exactly; "
+                         "it can't be combined with --archs or --use-default-platforms")
+        try:
+            deb, el = parse_builds(args.builds)
+        except ValueError as exc:
+            parser.error(f"--builds: {exc}")
+        if deb and not is_ceph:
+            parser.error(f"--builds: DEB builds ({', '.join(deb)}) are only synced for ceph, not {project}")
+        print(f"sync for: {project} {release} {sha1}")
+    else:
+        archs = [a for a in (args.archs or ",".join(DEFAULT_ARCHS)).split(",") if a]
+        if not archs:
+            parser.error("--archs must name at least one architecture")
+        print(f"sync for: {project} {release} {sha1}")
+        try:
+            deb_combos, el_versions = targets_for_release(release, args.use_default_platforms)
+        except PlatformTableError as exc:
+            print(f"ERROR: platform table: {exc}", file=sys.stderr)
+            return 1
+        deb = {combo: archs for combo in deb_combos} if is_ceph else {}
+        el = {version: archs for version in el_versions}
+    el_versions = list(el)
+    expected = {**deb, **el}
+    if expected:
+        print("Expected builds: " + "; ".join(f"{t} ({', '.join(a)})" for t, a in expected.items()) + ".")
 
     # All chacra and shaman queries happen before anything is synced; any problem is fatal.
     try:
+        if not expected:
+            raise RepoError(f"nothing to query for {project} {release} {sha1}: "
+                            "no EL versions, and no DEB combo (DEB is only synced for ceph)")
+
+        # Shaman's per-arch build records decide whether the build is finished at all.
+        check_shaman_builds(project, release, sha1, expected)
+
         highest, versions = None, {}
-        if is_ceph and deb_combos:
-            highest, versions = pick_deb_combo(project, release, sha1, deb_combos)
+        if deb:
+            highest, versions = pick_deb_combo(project, release, sha1, deb)
 
         endpoints = [(el, f"https://chacra.ceph.com/repos/{project}/{release}/{sha1}/{el}") for el in el_versions]
 
-        if not endpoints and not versions:
-            raise RepoError(f"nothing to query in chacra for {project} {release} {sha1}: "
-                            "no EL versions, and no DEB combo (DEB is only synced for ceph)")
-
         # chacra_status() guarantees each response has a valid extra.version; they must all agree.
-        versions.update({what: chacra_status(what, url)["extra"]["version"] for what, url in endpoints})
+        versions.update({what: chacra_status(what, url, el[what])["extra"]["version"] for what, url in endpoints})
         if len(set(versions.values())) != 1:
             detail = ", ".join(f"{what}={v}" for what, v in versions.items())
             raise RepoError(f"chacra repos for {project} {release} {sha1} disagree on extra.version: {detail}")
