@@ -2,5 +2,11 @@
 ssl_support_email: "adeza@redhat.com"
 ssl_webroot_base_path: "/var/www"
 
+# TLS key exchange groups. Prepend X25519MLKEM768 on hosts whose nginx is
+# built against OpenSSL >= 3.5; older OpenSSL rejects the name.
+ssl_ecdh_curve: "X25519:secp384r1"
+# Needs certbot >= 1.10; set to "--rsa-key-size 3072" on older certbot.
+letsencrypt_key_args: "--key-type rsa --rsa-key-size 3072"
+
 ssl_cert: "files/ssl/dev/ssl/ssl.crt"
 ssl_key: "files/ssl/dev/ssl/ssl.key"

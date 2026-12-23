@@ -35,7 +35,7 @@
     state: restarted
 
 - name: create (or renew) letsencrypt ssl cert
-  command: "letsencrypt certonly --webroot -w {{ ssl_webroot_base_path }}/{{ item.fqdn }} -d {{ item.fqdn }} --email {{ ssl_support_email }} --agree-tos --renew-by-default"
+  command: "letsencrypt certonly --webroot -w {{ ssl_webroot_base_path }}/{{ item.fqdn }} -d {{ item.fqdn }} --email {{ ssl_support_email }} --agree-tos --renew-by-default {{ letsencrypt_key_args }}"
   become: yes
   with_items: nginx_hosts
 
