@@ -102,6 +102,43 @@
     DEBFULLNAME: "{{ debfullname }}"
   when: tag|bool is true
 
+# Since ceph PR #63884, each change has a note file in ReleaseNotes/next/.
+# The script merges the note files into ReleaseNotes/release/v<version>.yaml
+# and deletes them. A branch that still uses PendingReleaseNotes has no script.
+# The script reads src/ceph_release, so these tasks come after the version tasks.
+- name: check if the release notes script exists
+  stat:
+    path: ceph/ReleaseNotes/generate-release-doc.py
+  register: release_notes_script
+
+# Keep the virtual environment out of the clone: "git add -A" must not add it.
+- name: install the modules of the release notes script
+  pip:
+    requirements: "{{ playbook_dir }}/ceph/ReleaseNotes/requirements.txt"
+    virtualenv: "{{ playbook_dir }}/release-notes-venv"
+    virtualenv_command: python3 -m venv
+  when:
+    - tag|bool is true
+    - release_notes_script.stat.exists
+
+# For a development release or a release candidate, the script writes no file.
+- name: record the release notes
+  command: "{{ playbook_dir }}/release-notes-venv/bin/python3 ReleaseNotes/generate-release-doc.py release v{{ version }}"
+  args:
+    chdir: ceph
+  when:
+    - tag|bool is true
+    - release_notes_script.stat.exists
+
+# "git commit -a" does not add new files, so add the merged release file here.
+- name: stage the release notes
+  command: git add -A ReleaseNotes/
+  args:
+    chdir: ceph
+  when:
+    - tag|bool is true
+    - release_notes_script.stat.exists
+
 - name: git config user.name
   command: git config user.name "Ceph Release Team"
   args:
