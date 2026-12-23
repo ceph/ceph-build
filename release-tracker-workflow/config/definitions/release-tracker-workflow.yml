@@ -81,6 +81,14 @@
           name: SKIP_TRACKER_UPDATE
           description: "If true, do not post to Redmine."
           default: true
+      - bool:
+          name: TRACKER_DRIVEN
+          description: "Read suites and branch from TRACKER_ISSUE_ID via Redmine."
+          default: false
+      - string:
+          name: FIELD_CONFIG
+          description: "Path to qa_run_field_ids.yaml in workspace."
+          default: "release-tracker-workflow/config/qa_run_field_ids.yaml"
       - string:
           name: CEPH_BUILD_BRANCH
           description: "Use the Jenkinsfile from this ceph-build branch"

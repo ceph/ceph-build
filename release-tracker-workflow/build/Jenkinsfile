@@ -48,9 +48,11 @@ pipeline {
         string(name: 'SHAMAN_WAIT_PLATFORMS', defaultValue: 'ubuntu-noble-default,centos-9-default', description: 'Comma-separated platforms for wait_for_shaman_sha1.py --platform (must match Shaman, e.g. ubuntu-jammy for older branches).')
         string(name: 'SUITE_WAIT_SLEEP', defaultValue: '15', description: 'Seconds to sleep after scheduling all suites before teuthology-wait.')
         booleanParam(name: 'SKIP_TRACKER_UPDATE', defaultValue: true, description: 'If true, do not post to Redmine. Enable only when you want to update the tracker.')
+        string(name: 'FIELD_CONFIG', defaultValue: 'release-tracker-workflow/config/qa_run_field_ids.yaml', description: 'Path to qa_run_field_ids.yaml.')
+        booleanParam(name: 'TRACKER_DRIVEN', defaultValue: false, description: 'Read run plan from TRACKER_ISSUE_ID via Redmine (QA Run / Release QA).')
     }
     stages {
-        stage('Checkout and Resolve SHA1') {
+        stage('Checkout ceph-build') {
             steps {
                 script {
                     if (params.WORKFLOW_REPO?.trim()) {
@@ -59,6 +61,64 @@ pipeline {
                     } else {
                         checkout scm
                     }
+                }
+            }
+        }
+        stage('Load QA ticket') {
+            when { expression { return params.TRACKER_DRIVEN } }
+            steps {
+                script {
+                    def tid = params.TRACKER_ISSUE_ID?.trim()
+                    if (!tid || !(tid ==~ /^\d+$/)) {
+                        error('TRACKER_DRIVEN requires numeric TRACKER_ISSUE_ID')
+                    }
+                    def fieldCfg = params.FIELD_CONFIG?.trim()
+                    if (!fieldCfg || fieldCfg.contains('..')) {
+                        error('invalid FIELD_CONFIG path')
+                    }
+                    def cfgPath = fieldCfg.startsWith('/') ? fieldCfg : "${env.WORKSPACE}/${fieldCfg}"
+                    def planFile = "${env.WORKSPACE}/qa_run_plan.json"
+                    def fetchScript = "${env.PIPELINE_DIR}/scripts/fetch_qa_run.py"
+                    if (!fileExists(fetchScript)) {
+                        error("missing ${fetchScript}")
+                    }
+                    withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
+                        withEnv(['REDMINE_URL=https://tracker.ceph.com']) {
+                            def st = sh(
+                                script: "cd '${env.PIPELINE_DIR}/scripts' && python3 fetch_qa_run.py --issue-id ${tid} --config '${cfgPath}' --out '${planFile}'",
+                                returnStatus: true,
+                            )
+                            if (st != 0) {
+                                error("fetch_qa_run.py failed (exit ${st}); check ticket fields and tracker type")
+                            }
+                        }
+                    }
+                    def plan = readJSON(file: planFile)
+                    env.PLAN_LOADED = 'true'
+                    env.PLAN_ISSUE_ID = "${plan.issue_id}"
+                    env.PLAN_TRACKER = plan.tracker?.toString() ?: ''
+                    env.PLAN_CEPH_BRANCH = plan.integration_branch?.toString()?.trim()
+                    env.PLAN_CEPH_SHA1 = plan.ceph_sha1?.toString()?.trim() ?: ''
+                    env.PLAN_SUITE_LIST = plan.suites?.join(',') ?: ''
+                    env.PLAN_SUITE_LIST_SOURCE = plan.suite_list_url?.toString()?.trim() ?: ''
+                    env.PLAN_MACHINE_TYPE = plan.suite_machine_type?.toString()?.trim() ?: ''
+                    env.PLAN_SUITE_LIMIT = plan.suite_limit?.toString()?.trim() ?: ''
+                    env.PLAN_SUITE_SUBSET = plan.suite_subset?.toString()?.trim() ?: ''
+                    if (!env.PLAN_CEPH_BRANCH) {
+                        error('QA ticket plan missing integration branch')
+                    }
+                    if (env.PLAN_CEPH_SHA1) {
+                        env.SHA1 = env.PLAN_CEPH_SHA1
+                    }
+                    currentBuild.description = "#${env.PLAN_ISSUE_ID} ${env.PLAN_TRACKER} ${env.PLAN_CEPH_BRANCH}"
+                    echo "Tracker-driven plan: branch=${env.PLAN_CEPH_BRANCH} suites=${env.PLAN_SUITE_LIST}"
+                }
+            }
+        }
+        stage('Resolve SHA1') {
+            when { expression { return !params.TRACKER_DRIVEN } }
+            steps {
+                script {
                     if (params.CEPH_SHA1?.trim()) {
                         env.SHA1 = params.CEPH_SHA1.trim()
                         echo "Using CEPH_SHA1: ${env.SHA1} (must exist on Shaman for branch ${params.CEPH_BRANCH})"
@@ -113,15 +173,42 @@ pipeline {
             steps {
                 script {
                     def w = "${env.PIPELINE_DIR}/scripts/wait_for_shaman_sha1.py"
-                    if (fileExists(w)) sh "python3 ${w} --branch ${params.CEPH_BRANCH} --sha1 ${env.SHA1} --timeout ${params.SHAMAN_WAIT_TIMEOUT} --interval ${params.SHAMAN_WAIT_INTERVAL} --platform ${params.SHAMAN_WAIT_PLATFORMS}"
-                    else echo "wait_for_shaman_sha1.py not found; continuing."
+                    def branch = effectiveCephBranch()
+                    if (!fileExists(w)) {
+                        echo "wait_for_shaman_sha1.py not found; continuing."
+                        return
+                    }
+                    def shaArg = env.SHA1?.trim() ?: ''
+                    if (shaArg) {
+                        sh "python3 ${w} --branch ${branch} --sha1 ${shaArg} --timeout ${params.SHAMAN_WAIT_TIMEOUT} --interval ${params.SHAMAN_WAIT_INTERVAL} --platform ${params.SHAMAN_WAIT_PLATFORMS}"
+                    } else {
+                        def discovered = sh(
+                            script: "python3 ${w} --branch ${branch} --timeout ${params.SHAMAN_WAIT_TIMEOUT} --interval ${params.SHAMAN_WAIT_INTERVAL} --platform ${params.SHAMAN_WAIT_PLATFORMS}",
+                            returnStdout: true,
+                        ).trim()
+                        if (!discovered) {
+                            error("Shaman wait returned no SHA1 for branch ${branch}")
+                        }
+                        env.SHA1 = discovered
+                        echo "Shaman SHA1 for ${branch}: ${env.SHA1}"
+                    }
                 }
             }
         }
         stage('Resolve suite list') {
             steps {
                 script {
-                    env.SUITE_LIST = resolveSuiteList(params.SUITE_LIST_SOURCE, params.SUITE_NAME, params.CEPH_BRANCH, params.RELEASE_VERSION)
+                    def branch = effectiveCephBranch()
+                    if (env.PLAN_LOADED == 'true') {
+                        def src = env.PLAN_SUITE_LIST_SOURCE?.trim()
+                        if (src) {
+                            env.SUITE_LIST = resolveSuiteList(src, env.PLAN_SUITE_LIST?.split(',')?.find { it?.trim() } ?: 'smoke', branch, params.RELEASE_VERSION)
+                        } else {
+                            env.SUITE_LIST = env.PLAN_SUITE_LIST?.trim() ?: params.SUITE_NAME
+                        }
+                    } else {
+                        env.SUITE_LIST = resolveSuiteList(params.SUITE_LIST_SOURCE, params.SUITE_NAME, branch, params.RELEASE_VERSION)
+                    }
                     echo "Suites to run: ${env.SUITE_LIST}"
                 }
             }
@@ -186,9 +273,10 @@ pipeline {
                         envVars << "TEUTHOLOGY_CONFIG=${teuthologyConfigPath}"
                     }
                     def runInfos = []
+                    def cephBranch = effectiveCephBranch()
                     withEnv(envVars) {
                         for (suite in suites) {
-                            def runName = scheduleSuiteOnly(params.CEPH_BRANCH, env.SHA1, suite)
+                            def runName = scheduleSuiteOnly(cephBranch, env.SHA1, suite)
                             if (runName) runInfos << [suite, runName]
                         }
                     }
@@ -277,9 +365,12 @@ pipeline {
                     if (!env.TEUTHOLOGY_RUN_NAMES) env.TEUTHOLOGY_RUN_NAMES = env.TEUTHOLOGY_RUN_NAME
                     if (!env.BUILD_JOB_URL) env.BUILD_JOB_URL = 'N/A'
                     def lines = []
+                    if (env.PLAN_LOADED == 'true' && env.PLAN_ISSUE_ID?.trim()) {
+                        lines << "QA ticket: https://tracker.ceph.com/issues/${env.PLAN_ISSUE_ID.trim()}"
+                    }
                     lines << "Release workflow: ${env.BUILD_URL}"
                     lines << "Version: ${params.RELEASE_VERSION}"
-                    lines << "Branch: ${params.CEPH_BRANCH}"
+                    lines << "Branch: ${effectiveCephBranch()}"
                     lines << "SHA1: ${env.SHA1}"
                     lines << "Build job: ${env.BUILD_JOB_URL}"
                     lines << ''
@@ -305,14 +396,20 @@ pipeline {
             }
         }
         stage('Update tracker') {
-            when { expression { return !params.SKIP_TRACKER_UPDATE && params.TRACKER_ISSUE_ID?.trim() } }
+            when {
+                expression {
+                    def tid = params.TRACKER_ISSUE_ID?.trim() ?: env.PLAN_ISSUE_ID?.trim()
+                    return !params.SKIP_TRACKER_UPDATE && tid
+                }
+            }
             steps {
                 script {
+                    def tid = params.TRACKER_ISSUE_ID?.trim() ?: env.PLAN_ISSUE_ID?.trim()
                     def scriptPath = "${env.PIPELINE_DIR}/build/scripts/redmine_post_note.sh"
                     withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
                         withEnv(['REDMINE_URL=https://tracker.ceph.com']) {
-                            if (fileExists(scriptPath)) sh "bash ${scriptPath} ${params.TRACKER_ISSUE_ID.trim()} ${WORKSPACE}/tracker_note.txt"
-                            else echo "Redmine script not found; post tracker_note.txt manually to #${params.TRACKER_ISSUE_ID}"
+                            if (fileExists(scriptPath)) sh "bash ${scriptPath} ${tid} ${WORKSPACE}/tracker_note.txt"
+                            else echo "Redmine script not found; post tracker_note.txt manually to #${tid}"
                         }
                     }
                 }
@@ -321,7 +418,7 @@ pipeline {
         stage('Release notes stub and archive') {
             steps {
                 script {
-                    writeFile file: "${WORKSPACE}/release_notes_draft.md", text: "# Ceph ${params.RELEASE_VERSION} (${params.CEPH_BRANCH})\n\nBranch: ${params.CEPH_BRANCH}\nSHA1: ${env.SHA1}\nBuild job: ${env.BUILD_JOB_URL ?: 'N/A'}\nSuite: ${env.TEUTHOLOGY_RUN_NAME ?: 'N/A'}\n\nTracker #${params.TRACKER_ISSUE_ID ?: '(not set)'}."
+                    writeFile file: "${WORKSPACE}/release_notes_draft.md", text: "# Ceph ${params.RELEASE_VERSION} (${effectiveCephBranch()})\n\nBranch: ${effectiveCephBranch()}\nSHA1: ${env.SHA1}\nBuild job: ${env.BUILD_JOB_URL ?: 'N/A'}\nSuite: ${env.TEUTHOLOGY_RUN_NAME ?: 'N/A'}\n\nTracker #${params.TRACKER_ISSUE_ID ?: '(not set)'}."
                     archiveArtifacts artifacts: "release_notes_draft.md", allowEmptyArchive: true
                 }
             }
@@ -473,6 +570,13 @@ def resolveSuiteList(String source, String defaultSuite, String branch, String v
     return list ? list.join(',') : defaultSuite
 }
 
+def effectiveCephBranch() {
+    if (env.PLAN_LOADED == 'true' && env.PLAN_CEPH_BRANCH?.trim()) {
+        return env.PLAN_CEPH_BRANCH.trim()
+    }
+    return params.CEPH_BRANCH
+}
+
 def scheduleSuiteOnly(String branch, String sha1, String suiteName) {
     if (!suiteName?.trim()) return null
     def safeName = suiteName.replaceAll('/', '_')
@@ -483,12 +587,18 @@ def scheduleSuiteOnly(String branch, String sha1, String suiteName) {
         if (!fileExists(runner)) {
             error("run_teuthology_suite.sh not found: ${runner}")
         }
-        def machineType = params.SUITE_MACHINE_TYPE?.trim() ?: 'trial'
-        def suiteLimit = params.SUITE_LIMIT?.trim() ?: '1'
+        def machineType = (env.PLAN_LOADED == 'true' && env.PLAN_MACHINE_TYPE?.trim())
+            ? env.PLAN_MACHINE_TYPE.trim()
+            : (params.SUITE_MACHINE_TYPE?.trim() ?: 'trial')
+        def suiteLimit = (env.PLAN_LOADED == 'true' && env.PLAN_SUITE_LIMIT?.trim())
+            ? env.PLAN_SUITE_LIMIT.trim()
+            : (params.SUITE_LIMIT?.trim() ?: '1')
         def suiteRepo = params.SUITE_REPO?.trim() ?: ''
         def suiteSha = params.SUITE_SHA?.trim() ?: ''
         def jobThreshold = params.SUITE_JOB_THRESHOLD?.trim() ?: ''
-        def subset = params.SUITE_SUBSET?.trim() ?: ''
+        def subset = (env.PLAN_LOADED == 'true' && env.PLAN_SUITE_SUBSET?.trim())
+            ? env.PLAN_SUITE_SUBSET.trim()
+            : (params.SUITE_SUBSET?.trim() ?: '')
         withEnv([
             "SUITE_NAME=${suiteName}",
             "CEPH_BRANCH=${branch}",
