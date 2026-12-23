@@ -5,7 +5,8 @@ Thin Jenkins jobs that expand **daily/weekly cadence** into **SUITE_RUNS_JSON** 
 suite) and invoke **teuthology-runner**.
 
 - ``teuthology-nightly-cadence``: ``cadenceSteps`` expands to JSON (random ``--subset`` per ``N``). **Daily** is
-  ``smoke`` plus one suite from the per-branch weekly list (index by UTC day); **main** and **umbrella** use
+  ``smoke`` plus the suites from the per-branch weekly list whose index matches the UTC day
+  (each entry runs once per 7 days); **main** and **umbrella** use
   the same suite list and daily behavior. **Weekly** runs the full list (same definitions as ``ceph.git``
   ``qa/crontab/teuthology-cronjobs`` by branch).
 - ``teuthology-nightly-cadence-trigger``: JJB ``timed`` block, ``TZ=Etc/UTC``, ``wait: false``. Timer runs

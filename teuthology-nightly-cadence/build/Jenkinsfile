@@ -257,22 +257,27 @@ def cadenceSteps(String cadence, String branch) {
     }
     def utcCal = Calendar.getInstance(TimeZone.getTimeZone('UTC'))
     def epochDay = utcCal.getTimeInMillis().intdiv(86400000L)
-    def idx = (epochDay % weeklies.size()) as int
+    // Entry i runs on days where epochDay % n == i % n. With n = min(7, size) every entry runs
+    // once per 7 days (some days run two entries) instead of once per size days.
+    def n = Math.min(7, weeklies.size())
+    def todays = []
+    for (int i = 0; i < weeklies.size(); i++) {
+        if (i % n == epochDay % n) {
+            todays << weeklies[i]
+        }
+    }
     if (b in ['main', 'umbrella']) {
-        return [
-            smokeStep,
-            weeklies[idx],
-        ]
+        return [smokeStep] + todays
     }
     // tentacle/squid: smoke runs on Sunday only, matching crontab (08/16 05 * * 0).
     if (b in ['tentacle', 'squid']) {
         def dow = Calendar.getInstance(TimeZone.getTimeZone('UTC')).get(Calendar.DAY_OF_WEEK)
         if (dow == Calendar.SUNDAY) {
-            return [smokeStep, weeklies[idx]]
+            return [smokeStep] + todays
         }
-        return [weeklies[idx]]
+        return todays
     }
-    return [weeklies[idx]]
+    return todays
 }
 
 @NonCPS
