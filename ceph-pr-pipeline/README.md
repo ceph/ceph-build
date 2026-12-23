@@ -165,6 +165,30 @@ validation or one-off manual windows builds.
   handled by the standalone `ceph-pull-requests-ppc64le` freestyle job (fed
   by the same webhook), not by this pipeline.
 
+## Credentials and PR code
+
+Every build and test leg runs the PR's code on the builder itself (`bwc`
+executes the PR's `src/script/build-with-container.py`), so no credential is
+bound for a whole stage:
+
+- `github-app-ceph-jenkins`: only on `built-in`, the controller, where no
+  PR code runs: the prepare stage, the Signed-off-by and submodule checks,
+  and every status POST.  A builder keeps whatever an earlier PR's build
+  left on it, so a token bound there is exposed even before this build's
+  PR code has run.
+- `doli-lrc-pr-builds-ro` (read-only): around cache lookups and downloads.
+  Until that credential exists the pipeline warns and reads with the
+  read-write key.
+- `doli-lrc-pr-builds` (read-write): around the two cache uploads only, on
+  the x86_64 and arm64 build nodes.  Still on a builder: moving it off
+  would need presigned multipart uploads minted on the controller.
+- Docker Hub: no login.  `scripts/docker_mirror.sh` points podman at the
+  `mirror-docker` proxy cache on quay-int for `docker.io` images.
+- `ceph_win_ci_private_key`: only while the Windows client VM is started,
+  before the PR's code runs on that node.  `setup_build_ssh_key` then
+  authorizes a key generated for the build on the VM, and the rest of the
+  leg uses that.
+
 ## Rollout
 
 1. Credentials: `pr-check-trigger-token`, `github-app-ceph-jenkins` (GitHub
@@ -172,9 +196,10 @@ validation or one-off manual windows builds.
    pull requests and issues write and contents/metadata read; both the
    trigger and the pipeline bind it as a username/password credential and
    get a one-hour installation token, so the pipeline binds it around each
-   API call rather than once per run), `dgalloway-docker-hub`,
-   `doli-lrc-pr-builds` (RGW keys for the `ceph-pr-builds` user on the doli
-   LRC), `ceph_win_ci_private_key`.
+   API call rather than once per run), `doli-lrc-pr-builds` (RGW keys for
+   the `ceph-pr-builds` user on the doli LRC), `doli-lrc-pr-builds-ro`
+   (keys that can only read the `ceph-pr-builds` bucket), `ceph_win_ci_private_key`.
+   See "Credentials and PR code" below for where each one is bound.
 2. Deploy both jobs with JJB, and set up the `ceph-build-trusted` pipeline
    library once (`trusted-library/README.md`).  The jobs use it to abort
    superseded builds; they need no script approvals.
