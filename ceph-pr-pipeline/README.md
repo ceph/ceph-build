@@ -1,7 +1,7 @@
 # ceph-pr-pipeline
 
 One pipeline for all ceph.git PR checks, replacing the GitHub Pull Request
-Builder plugin and six freestyle jobs.  ceph.git is cloned once and built once
+Builder plugin and seven freestyle jobs.  ceph.git is cloned once and built once
 (x86_64, with tests); the test legs run on separate builders from the shared
 build tree.  The GitHub status contexts are unchanged, so branch protection
 rules don't change.
@@ -14,6 +14,7 @@ rules don't change.
 | `ceph API tests` | [ceph-pr-api](../attic/ceph-pr-api/) | shared build → API tests on its own builder |
 | `ceph windows tests` | [ceph-windows-pull-requests](../attic/ceph-windows-pull-requests/) | parallel leg, containerized builds + one Windows VM (see below) |
 | `make check (arm64)` | [ceph-pull-requests-arm64](../attic/ceph-pull-requests-arm64/) | parallel leg, build+test on one arm64 node |
+| `ceph dashboard tests` | [ceph-dashboard-pull-requests](../attic/ceph-dashboard-pull-requests/) | shared build → Cypress e2e on its own builder; only for PRs labelled `dashboard` or on "jenkins test dashboard" |
 
 ## Flow
 
@@ -30,7 +31,8 @@ webhook (pull_request / issue_comment)
                  build ceph           (huge)  ONE clone, bwc -e buildtests, tree + image → S3
                  ├─ make check        tree + image ← S3, bwc -e tests
                  ├─ ceph API tests A  tree + image ← S3, run-backend-api-tests <modules> (in container)
-                 └─ ceph API tests B  tree + image ← S3, run-backend-api-tests <modules> (in container)
+                 ├─ ceph API tests B  tree + image ← S3, run-backend-api-tests <modules> (in container)
+                 └─ ceph dashboard tests  tree + image ← S3, bwc -e build, run-frontend-e2e-tests (in container)
 ```
 
 - **Cache:** build trees are zstd-tarred to the Sepia LRC's RGW (the doli

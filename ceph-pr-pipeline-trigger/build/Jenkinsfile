@@ -13,6 +13,8 @@
 //     with write permission always; others only while the PR carries the
 //     ci-approved label).
 //   - Permission checks fail closed: if GitHub can't be asked, nothing runs.
+//   - The dashboard e2e check runs only for PRs carrying the "dashboard"
+//     label (adding the label starts it) or on "jenkins test dashboard".
 //   - A newly triggered run aborts still-running runs it supersedes: same
 //     PR on an older head, or a same-head run whose checks the new run
 //     fully covers.  A same-head run doing anything the new run won't redo
@@ -23,6 +25,7 @@ import groovy.transform.Field
 @Field String pipeline_job = "ceph-pr-pipeline"
 @Field String github_repo = "ceph/ceph"
 @Field String approval_label = "ci-approved"
+@Field String dashboard_label = "dashboard"
 @Field String github_api = "https://api.github.com"
 
 // CHECKS tokens -> GitHub status contexts reported by ceph-pr-pipeline.
@@ -34,6 +37,7 @@ import groovy.transform.Field
   "make-check-arm64": "make check (arm64)",
   "api":              "ceph API tests",
   "windows":          "ceph windows tests",
+  "dashboard":        "ceph dashboard tests",
 ]
 
 // Target-branch whitelists, same as the old freestyle jobs'.  Keep in sync
@@ -81,6 +85,7 @@ def phraseToChecks(String body) {
   if (body =~ /(?i)jenkins\s+test\s+make\s+check\s+arm64/)     { hits << "make-check-arm64" }
   if (body =~ /(?i)jenkins\s+test\s+api/)         { hits << "api" }
   if (body =~ /(?i)jenkins\s+test\s+windows/)     { hits << "windows" }
+  if (body =~ /(?i)jenkins\s+test\s+dashboard\b/) { hits << "dashboard" }
   return hits ? hits.join(" ") : null
 }
 
@@ -300,7 +305,9 @@ pipeline {
               event_desc = "${env.action} by ${env.sender}"
             }
             checks = all_checks.keySet().join(" ")
-            if (env.action == "labeled" && env.label_name != approval_label) {
+            if (env.action == "labeled" && env.label_name == dashboard_label) {
+              checks = "dashboard"
+            } else if (env.action == "labeled" && env.label_name != approval_label) {
               skip_reason = "label '${env.label_name}' is not ${approval_label}"
             }
             // GHPRB's skip-build-phrase, kept for compatibility
@@ -327,9 +334,12 @@ pipeline {
           }
 
           // Drop checks the target branch doesn't get (e.g. no API tests
-          // for reef, no arm64 off main).
+          // for reef, no arm64 off main), and the dashboard check unless
+          // the PR carries the label or the comment asked for it by name.
+          def dashboard_wanted = pr_labels.contains(dashboard_label) ||
+              (is_comment && (env.comment_body ?: "") ==~ /(?is).*jenkins\s+test\s+dashboard\b.*/)
           checks = checks.tokenize(" ").findAll {
-            branchAllows(it, target_branch)
+            branchAllows(it, target_branch) && (it != "dashboard" || dashboard_wanted)
           }.join(" ")
           if (!checks) {
             skip_reason = "no requested checks apply to PRs targeting ${target_branch}"
@@ -341,7 +351,7 @@ pipeline {
           def approved = pr_labels.contains(approval_label)
           if (is_comment) {
             authorized = approved || hasCiPermission(env.comment_author)
-          } else if (env.action == "labeled") {
+          } else if (env.action == "labeled" && env.label_name == approval_label) {
             // Labels only need triage permission, a lower bar than the
             // write access required of authors whose CI runs automatically;
             // honor the label only when the person who added it meets that
@@ -369,7 +379,7 @@ pipeline {
               // wins the race, the other's removal 404s harmlessly.
               revokeApproval("PR was updated after approval")
             }
-          } else {  // opened, reopened
+          } else {  // opened, reopened, dashboard label added
             authorized = approved || hasCiPermission(author)
           }
           // Lookups only run when the outcome depends on them, so a failed
@@ -397,7 +407,7 @@ pipeline {
             // GitHub couldn't be asked, so this says nothing about the PR:
             // mark only the checks this event wanted, say how to retry, and
             // make the build stand out in the job's history.
-            def retry = env.action == "labeled" ? "re-add '${approval_label}'" :
+            def retry = env.action == "labeled" ? "re-add '${env.label_name}'" :
                         env.action == "created" ? "repeat the comment" :
                         "comment 'jenkins retest'"
             all_checks.each { key, context ->
@@ -415,7 +425,8 @@ pipeline {
           // Leave every applicable check pending so required contexts show
           // what's blocking, and nothing runs until the label is (re-)added.
           all_checks.each { key, context ->
-            if (branchAllows(key, target_branch)) {
+            if (branchAllows(key, target_branch) &&
+                (key != "dashboard" || checks.tokenize(" ").contains(key))) {
               postStatus(context, "pending",
                 "awaiting '${approval_label}' label from a Ceph developer",
                 "${env.JOB_URL}")
