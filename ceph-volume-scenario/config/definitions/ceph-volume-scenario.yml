@@ -45,6 +45,7 @@
     scm:
       - git:
           url: $CEPH_REPO_URL
+          reference-repo: /home/jenkins-build/ceph-mirror.git
           branches:
             - $CEPH_BRANCH
           refspec: +refs/pull/*:refs/remotes/origin/pr/*

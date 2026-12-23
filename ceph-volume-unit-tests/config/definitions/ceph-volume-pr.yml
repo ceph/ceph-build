@@ -65,6 +65,7 @@
     scm:
       - git:
           url: https://github.com/ceph/ceph
+          reference-repo: /home/jenkins-build/ceph-mirror.git
           browser: auto
           branches:
             - origin/pr/${{ghprbPullId}}/merge
