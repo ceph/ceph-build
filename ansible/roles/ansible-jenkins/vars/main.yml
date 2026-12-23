@@ -2,6 +2,8 @@
 jenkins_dest: /opt/jenkins
 jenkins_lib: /var/lib/jenkins
 jenkins_jobs: '{{ jenkins_lib }}/jobs'
+jenkins_casc_dir: '{{ jenkins_lib }}/casc'
+jenkins_casc_source_file: '{{ jenkins_lib }}/io.jenkins.plugins.casc.CasCGlobalConfig.xml'
 jenkins:
   dependencies: # Jenkins dependencies
     - 'git'
