@@ -186,8 +186,8 @@ validation or one-off manual windows builds.
 5. Flip: disable the GHPRB triggers on the six old jobs, drop `STATUS_PREFIX`.
 6. The cache lives in the dedicated `ceph-pr-builds` bucket on the doli
    LRC's RGW (any `doli0N.front.sepia.ceph.com:8080` endpoint; the legs
-   pick the first one that answers).  The bucket-wide 21-day expiry
-   lifecycle rule and a 20T quota on the `ceph-pr-builds` RGW user live
+   pick the first one that answers).  The bucket-wide 7-day expiry
+   lifecycle rule and a 55T quota on the `ceph-pr-builds` RGW user live
    server-side.  The per-builder ceph.git mirrors
    create themselves on first use.
 

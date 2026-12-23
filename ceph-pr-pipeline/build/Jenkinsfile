@@ -32,7 +32,7 @@ import groovy.transform.Field
     "http://doli05.front.sepia.ceph.com:8080 " +
     "http://doli06.front.sepia.ceph.com:8080"
 // Dedicated bucket owned by the ceph-pr-builds RGW user (doli-lrc-pr-builds
-// credential): bucket-wide 21-day expiry lifecycle rule and a 20T user quota
+// credential): bucket-wide 7-day expiry lifecycle rule and a 55T user quota
 // live server-side, and bucket usage == pipeline usage.
 @Field String cache_bucket = "ceph-pr-builds"
 
