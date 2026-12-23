@@ -19,13 +19,11 @@ Jenkinsfile and script come from, so changes can be tested before merging.
 Prerequisites
 -------------
 
-These steps should only have to be performed when a new teuthology host is being set up but it's good to have documented.
+These steps should only have to be performed when the agent is rebuilt but it's good to have documented.
 
-#. Run the ``ansible/examples/slave_teuthology.yml`` playbook against the teuthology host.
+#. The job runs on the ``lab-automation`` agent, the ``jenkins-lab-agent`` VM defined in ceph/sepia-openshift.  That VM builds itself with ``ansible/examples/builder.yml`` and gets its ``/etc/teuthology.yaml`` from a Secret.
 
-#. Copy ``/etc/teuthology.yaml`` to ``/home/jenkins-build/.teuthology.yml`` and remove the ``fog:`` yaml block.  This is so the job doesn't attempt to provision testnodes using FOG when locking machines.  (The job drives FOG deploys itself via the FOG API.)
-
-#. The ``jenkins-build`` user on the teuthology host needs the ``jenkins-unprivileged`` ssh key (1Password vault "Ceph - Upstream") as ``~/.ssh/id_ed25519``.  It is deliberately not a ``cm`` key: it reaches testnodes as ``ubuntu`` (the FOG server's ``inject_jenkins_key.sh`` postdownload hook from the ceph-cm-ansible_ ``fog-server`` role adds it to every deployed image; MAAS's ``jenkins`` user injects it into MAAS deploys) and the dnsmasq server as the limited-sudo ``jenkins-unprivileged`` user.
+#. The ``lab-automation-ssh-key`` **SSH Username with private key** credential must exist in Jenkins (shared with the builder-reimage job).  The job loads it into an ssh agent; the key is not kept on the agent host.  It is deliberately not a ``cm`` key: it reaches testnodes as ``ubuntu`` (the FOG server's ``inject_jenkins_key.sh`` postdownload hook from the ceph-cm-ansible_ ``fog-server`` role adds it to every deployed image; MAAS's ``jenkins`` user injects it into MAAS deploys) and the dnsmasq server as the limited-sudo ``jenkins-unprivileged`` user.
 
 #. Run the ceph-cm-ansible_ ``jenkins-unprivileged.yml`` playbook against the dnsmasq server (``soko01``, inventory group ``jenkins_unprivileged_hosts``).  It creates the ``jenkins-unprivileged`` user whose only sudo right is ``/usr/local/sbin/pxe-target``, which the job uses to update PXE entries.
 
@@ -37,7 +35,7 @@ These steps should only have to be performed when a new teuthology host is being
 
 **NOTE:** This job also relies on:
 
-- ceph-sepia-secrets_ -- If the job is being run on a teuthology host, ``/etc/ansible`` should already be symlinked to a ceph-sepia-secrets checkout.
+- ceph-sepia-secrets_ -- cloned into the workspace with the ``github-app-ceph-jenkins`` token; the ansible phase takes its inventory and secrets from that clone.
 - ceph-cm-ansible/tools_ -- ``prep-fog-capture.yml`` preps a host for capturing.
 - The fsck postinit hook on the FOG server (``/images/dev/postinitscripts/fsck_before_capture.sh``, sourced by ``fog.postinit``).  The job refreshes it over ssh when it can, but installing it once by hand is enough for ``FSCKMETHOD=fog-postinit``.
 - ssh access as ``jenkins-unprivileged`` to the dnsmasq server (``soko01``) -- the job runs ``sudo pxe-target <host> <fog|maas>`` there, which flips the host's ``dhcp-host=set:fog,...`` tag in ``/etc/dnsmasq.d/pok/front.conf`` and restarts dnsmasq.  Needed for ``FSCKMETHOD=maas-rescue`` and ``STARTWITHMAAS``.

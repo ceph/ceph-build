@@ -158,13 +158,14 @@ ansible_runner.sh retries each playbook up to three times and prints a final sum
 To reproduce this pipeline, the following are required:
 
 - Jenkins pipeline job configured with the JJB definition `builder-reimage/config/definitions/builder-reimage.yml`
-- Jenkins agent with the teuthology label
+- Jenkins agent with the `lab-automation` label (the `jenkins-lab-agent` VM in ceph/sepia-openshift)
 - Jenkins credentials:
 
   - maas-api-key
   - builder-api-token
   - ansible-vault-pass
   - github-app-ceph-jenkins
+  - lab-automation-ssh-key (ssh key MaaS injects for the deployed builder's default user)
 
 
 - access to the required GitHub repositories
