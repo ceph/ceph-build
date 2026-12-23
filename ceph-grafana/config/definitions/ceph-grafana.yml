@@ -48,3 +48,18 @@
               password: CONTAINER_REPO_PASSWORD
       - build-name:
           name: "#${{BUILD_NUMBER}} ${{BRANCH}}, ${{ARCH}}"
+
+    publishers:
+      # "make push" writes the quay.io login here and only "make clean"
+      # removes it, which a failed push never reaches
+      - postbuildscript:
+          builders:
+            - role: SLAVE
+              build-on:
+                  - SUCCESS
+                  - UNSTABLE
+                  - FAILURE
+                  - NOT_BUILT
+                  - ABORTED
+              build-steps:
+                - shell: 'sudo rm -f "$WORKSPACE/monitoring/grafana/build/auth.json"'
