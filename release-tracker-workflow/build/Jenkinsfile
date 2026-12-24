@@ -48,6 +48,7 @@ pipeline {
         string(name: 'SHAMAN_WAIT_PLATFORMS', defaultValue: 'ubuntu-noble-default,centos-9-default', description: 'Comma-separated platforms for wait_for_shaman_sha1.py --platform (must match Shaman, e.g. ubuntu-jammy for older branches).')
         string(name: 'SUITE_WAIT_SLEEP', defaultValue: '15', description: 'Seconds to sleep after scheduling all suites before teuthology-wait.')
         booleanParam(name: 'SKIP_TRACKER_UPDATE', defaultValue: true, description: 'If true, do not post to Redmine. Enable only when you want to update the tracker.')
+        string(name: 'FIELD_CONFIG', defaultValue: 'release-tracker-workflow/config/qa_run_field_ids.yaml', description: 'Path to qa_run_field_ids.yaml.')
     }
     stages {
         stage('Checkout and Resolve SHA1') {

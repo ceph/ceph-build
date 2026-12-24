@@ -1,0 +1,158 @@
+// Redmine QA Run / Release QA: verify QA Schedule Status -> Ready, start release-tracker-workflow.
+
+import groovy.transform.Field
+
+@Field String downstream_job = 'release-tracker-workflow'
+@Field String redmine_url = 'https://tracker.ceph.com'
+@Field List<String> allowed_trackers = ['QA Run', 'Release QA']
+@Field String ready_field_name = 'QA Schedule Status'
+@Field String ready_value = 'Ready'
+
+@Field String tracker_issue_id = ''
+@Field String skip_reason = ''
+
+def redmineGet(String path, String apiKey) {
+  def text = sh(
+    script: "curl -sf -H 'X-Redmine-API-Key: ${apiKey}' -H 'Accept: application/json' " +
+            "'${redmine_url}${path}'",
+    returnStdout: true,
+  )
+  return readJSON(text: text)
+}
+
+@NonCPS
+boolean journalDetailShowsReadyTransition(def details) {
+  if (details == null) {
+    return false
+  }
+  for (def d : details) {
+    def prop = d.property?.toString() ?: ''
+    def name = d.name?.toString() ?: ''
+    def newVal = d.new_value?.toString() ?: ''
+    if (prop == 'cf' && name == ready_field_name && newVal == ready_value) {
+      return true
+    }
+  }
+  return false
+}
+
+boolean latestJournalShowsReady(String issueId, String apiKey) {
+  def data = redmineGet("/issues/${issueId}.json?include=journals", apiKey)
+  def journals = data.issue?.journals
+  if (!journals) {
+    return false
+  }
+  return journalDetailShowsReadyTransition(journals[-1].details)
+}
+
+@NonCPS
+void cancelSupersededDownstream(String issueId) {
+  def job = jenkins.model.Jenkins.get().getItemByFullName(downstream_job)
+  if (job == null) {
+    return
+  }
+  for (def b : job.getBuilds()) {
+    if (!b.isBuilding()) {
+      continue
+    }
+    def params = b.getAction(hudson.model.ParametersAction.class)
+    def tid = params?.getParameter('TRACKER_ISSUE_ID')?.getValue()?.toString() ?: ''
+    if (tid == issueId) {
+      def exec = b.getExecutor() ?: b.getOneOffExecutor()
+      exec?.interrupt(hudson.model.Result.ABORTED)
+    }
+  }
+}
+
+pipeline {
+  agent any
+  options { skipDefaultCheckout(true) }
+  parameters {
+    string(name: 'REDMINE_CREDENTIAL_ID', defaultValue: 'redmine-api-key-teuthologyjenkins',
+           description: 'Secret text credential for tracker.ceph.com API.')
+    string(name: 'CEPH_BUILD_BRANCH', defaultValue: 'main',
+           description: 'ceph-build branch for downstream release-tracker-workflow.')
+    string(name: 'TRACKER_ISSUE_ID_OVERRIDE', defaultValue: '',
+           description: 'Used when generic-webhook did not set tracker_issue_id.')
+    string(name: 'TRACKER_NAME_OVERRIDE', defaultValue: '',
+           description: 'Used when generic-webhook did not set tracker_name.')
+    booleanParam(name: 'SKIP_READY_JOURNAL_CHECK', defaultValue: false,
+                 description: 'Skip Ready journal verification (default false).')
+    booleanParam(name: 'SKIP_TRACKER_UPDATE', defaultValue: false,
+                 description: 'Passed to downstream release-tracker-workflow.')
+    string(name: 'FIELD_CONFIG', defaultValue: 'release-tracker-workflow/config/qa_run_field_ids.yaml',
+           description: 'Path to qa_run_field_ids.yaml in ceph-build checkout.')
+  }
+  stages {
+    stage('evaluate webhook') {
+      steps {
+        script {
+          tracker_issue_id = (env.tracker_issue_id ?: params.TRACKER_ISSUE_ID_OVERRIDE ?: '').trim()
+          def tname = (env.tracker_name ?: params.TRACKER_NAME_OVERRIDE ?: '').trim()
+          if (!tracker_issue_id || !(tracker_issue_id ==~ /^\d+$/)) {
+            skip_reason = 'missing or invalid tracker_issue_id from webhook JSONPath'
+            return
+          }
+          if (!(tname in allowed_trackers)) {
+            skip_reason = "tracker '${tname}' not in ${allowed_trackers}"
+            return
+          }
+          currentBuild.description = "ticket #${tracker_issue_id} (${tname})"
+        }
+      }
+    }
+    stage('verify Ready transition') {
+      when { expression { !skip_reason } }
+      steps {
+        script {
+          if (params.SKIP_READY_JOURNAL_CHECK) {
+            echo 'SKIP_READY_JOURNAL_CHECK=true'
+            return
+          }
+          withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
+            if (!latestJournalShowsReady(tracker_issue_id, env.REDMINE_API_KEY)) {
+              skip_reason = "latest journal does not show '${ready_field_name}' -> '${ready_value}'"
+            }
+          }
+        }
+      }
+    }
+    stage('cancel superseded downstream') {
+      when { expression { !skip_reason } }
+      steps {
+        script {
+          cancelSupersededDownstream(tracker_issue_id)
+        }
+      }
+    }
+    stage('trigger release-tracker-workflow') {
+      when { expression { !skip_reason } }
+      steps {
+        script {
+          def downstream = build(
+            job: downstream_job,
+            wait: false,
+            waitForStart: true,
+            parameters: [
+              string(name: 'TRACKER_ISSUE_ID', value: tracker_issue_id),
+              booleanParam(name: 'SKIP_TRACKER_UPDATE', value: params.SKIP_TRACKER_UPDATE),
+              string(name: 'CEPH_BUILD_BRANCH', value: params.CEPH_BUILD_BRANCH),
+              string(name: 'FIELD_CONFIG', value: params.FIELD_CONFIG),
+            ],
+          )
+          currentBuild.description += " -> ${downstream_job} #${downstream.number}"
+        }
+      }
+    }
+  }
+  post {
+    always {
+      script {
+        if (skip_reason) {
+          currentBuild.description = (currentBuild.description ?: '') + " skipped (${skip_reason})"
+          echo "Skipped: ${skip_reason}"
+        }
+      }
+    }
+  }
+}
