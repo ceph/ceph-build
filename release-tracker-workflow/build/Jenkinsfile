@@ -115,6 +115,18 @@ pipeline {
                 }
             }
         }
+        stage('QA tracker: running') {
+            when {
+                expression {
+                    return params.TRACKER_DRIVEN && !params.SKIP_TRACKER_UPDATE && qaTrackerIssueId()
+                }
+            }
+            steps {
+                script {
+                    redmineQaUpdate(qaTrackerIssueId(), 'running', null, true)
+                }
+            }
+        }
         stage('Resolve SHA1') {
             when { expression { return !params.TRACKER_DRIVEN } }
             steps {
@@ -404,12 +416,17 @@ pipeline {
             }
             steps {
                 script {
-                    def tid = params.TRACKER_ISSUE_ID?.trim() ?: env.PLAN_ISSUE_ID?.trim()
-                    def scriptPath = "${env.PIPELINE_DIR}/build/scripts/redmine_post_note.sh"
-                    withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
-                        withEnv(['REDMINE_URL=https://tracker.ceph.com']) {
-                            if (fileExists(scriptPath)) sh "bash ${scriptPath} ${tid} ${WORKSPACE}/tracker_note.txt"
-                            else echo "Redmine script not found; post tracker_note.txt manually to #${tid}"
+                    def tid = qaTrackerIssueId()
+                    if (params.TRACKER_DRIVEN) {
+                        def qaStatus = qaRunFinishedStatus()
+                        redmineQaUpdate(tid, qaStatus, "${WORKSPACE}/tracker_note.txt", false)
+                    } else {
+                        def scriptPath = "${env.PIPELINE_DIR}/build/scripts/redmine_post_note.sh"
+                        withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
+                            withEnv(['REDMINE_URL=https://tracker.ceph.com']) {
+                                if (fileExists(scriptPath)) sh "bash ${scriptPath} ${tid} ${WORKSPACE}/tracker_note.txt"
+                                else echo "Redmine script not found; post tracker_note.txt manually to #${tid}"
+                            }
                         }
                     }
                 }
@@ -575,6 +592,52 @@ def effectiveCephBranch() {
         return env.PLAN_CEPH_BRANCH.trim()
     }
     return params.CEPH_BRANCH
+}
+
+String qaTrackerIssueId() {
+    return (params.TRACKER_ISSUE_ID?.trim() ?: env.PLAN_ISSUE_ID?.trim() ?: '')
+}
+
+String qaRunFinishedStatus() {
+    if (currentBuild.currentResult != 'SUCCESS') {
+        return 'failed'
+    }
+    if (fileExists("${WORKSPACE}/aggregate_table.txt")) {
+        def agg = readFile("${WORKSPACE}/aggregate_table.txt")
+        if (agg =~ /(?m)^\s*FAIL\b/ || agg.toLowerCase().contains('\tfail\t')) {
+            return 'failed'
+        }
+    }
+    return 'complete'
+}
+
+void redmineQaUpdate(String issueId, String qaStatus, String noteFile, boolean setJenkinsUrl) {
+    def updater = "${env.PIPELINE_DIR}/scripts/update_qa_run_tracker.py"
+    if (!fileExists(updater)) {
+        error("missing ${updater}")
+    }
+    def fieldCfg = params.FIELD_CONFIG?.trim() ?: 'release-tracker-workflow/config/qa_run_field_ids.yaml'
+    def cfgPath = fieldCfg.startsWith('/') ? fieldCfg : "${env.WORKSPACE}/${fieldCfg}"
+    def cmd = "cd '${env.PIPELINE_DIR}/scripts' && python3 update_qa_run_tracker.py --issue-id ${issueId} --config '${cfgPath}'"
+    if (qaStatus?.trim()) {
+        cmd += " --qa-status ${qaStatus.trim()}"
+    }
+    def extraEnv = ['REDMINE_URL=https://tracker.ceph.com']
+    if (setJenkinsUrl && env.BUILD_URL?.trim()) {
+        extraEnv << "QA_RUN_JENKINS_URL=${env.BUILD_URL.trim()}"
+        cmd += ' --jenkins-url "$QA_RUN_JENKINS_URL"'
+    }
+    if (noteFile?.trim() && fileExists(noteFile)) {
+        cmd += " --note-file '${noteFile.trim()}'"
+    }
+    withCredentials([string(credentialsId: params.REDMINE_CREDENTIAL_ID, variable: 'REDMINE_API_KEY')]) {
+        withEnv(extraEnv) {
+            def st = sh(script: cmd, returnStatus: true)
+            if (st != 0) {
+                echo "update_qa_run_tracker.py exited ${st} (field ids may be missing on tracker)"
+            }
+        }
+    }
 }
 
 def scheduleSuiteOnly(String branch, String sha1, String suiteName) {
