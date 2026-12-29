@@ -1,0 +1,44 @@
+- job:
+    name: release-tracker-workflow-trigger
+    project-type: pipeline
+    quiet-period: 5
+    concurrent: true
+    properties:
+      - build-discarder:
+          days-to-keep: 30
+          num-to-keep: 500
+    pipeline-scm:
+      scm:
+        - git:
+            url: https://github.com/ceph/ceph-build
+            branches:
+              - main
+            shallow-clone: true
+            submodule:
+              disable: true
+            wipe-workspace: true
+      script-path: release-tracker-workflow-trigger/build/Jenkinsfile
+      lightweight-checkout: true
+      do-not-fetch-tags: true
+
+    # Redmine webhook for QA Run / Release QA issue updates. Ready transition is
+    # checked in the Jenkinsfile (Redmine API). Point tracker at:
+    #   https://jenkins.ceph.com/generic-webhook-trigger/invoke?token=release-tracker-workflow-trigger
+    triggers:
+      - generic-webhook-trigger:
+          token: release-tracker-workflow-trigger
+          token-credential-id: release-tracker-webhook-token
+          print-contrib-var: true
+          post-content-params:
+            - type: JSONPath
+              key: tracker_issue_id
+              value: $.issue.id
+            - type: JSONPath
+              key: tracker_name
+              value: $.issue.tracker.name
+            - type: JSONPath
+              key: webhook_action
+              value: $.action
+          regex-filter-text: $tracker_name:$webhook_action
+          regex-filter-expression: "(?is)^(QA Run|Release QA):.*updated.*$"
+          cause: "Redmine QA ticket $tracker_issue_id ($tracker_name)"
