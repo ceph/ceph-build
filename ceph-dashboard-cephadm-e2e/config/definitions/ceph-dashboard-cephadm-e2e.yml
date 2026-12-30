@@ -117,6 +117,7 @@
           !include-raw-verbatim:
             - ../../../scripts/build_utils.sh
             - ../../../scripts/github_pr_webhook.sh
+            - ../../../ceph-dashboard-pull-requests/build/check_docs_pr_only
             - ../../../scripts/setup_container_runtime.sh
             - ../../../scripts/dashboard/install-e2e-test-deps.sh
             - ../../../scripts/dashboard/install-cephadm-e2e-deps.sh
