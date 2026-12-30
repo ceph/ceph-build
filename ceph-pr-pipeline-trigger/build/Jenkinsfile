@@ -4,7 +4,7 @@
 //
 // Policy implemented here:
 //   - PR authors with write or admin permission on ceph/ceph get CI
-//     automatically.
+//     automatically, as do PRs opened by the apps in trusted_apps.
 //   - Anyone else needs the "ci-approved" label on the PR.  Pushing new
 //     commits (including force-pushes) removes the label, cancels any running
 //     builds for the PR, and resets the status checks to pending until a Ceph
@@ -24,6 +24,10 @@ import groovy.transform.Field
 @Field String github_repo = "ceph/ceph"
 @Field String approval_label = "ci-approved"
 @Field String github_api = "https://api.github.com"
+// GitHub Apps whose PRs get CI automatically.  Apps can't be collaborators,
+// so the permission lookup can't vouch for them; only the app can author a
+// PR under its "[bot]" login.  Keep in sync with author-ci-perms.yml.
+@Field List trusted_apps = ["ceph-jenkins-ci[bot]"]
 
 // CHECKS tokens -> GitHub status contexts reported by ceph-pr-pipeline.
 // Keep in sync with the "contexts" map in ceph-pr-pipeline/build/Jenkinsfile.
@@ -144,9 +148,13 @@ def ghApi(String path) {
 // else is retried, then denied and recorded in lookup_failed so the denial
 // can be told apart from a real "no".
 def hasCiPermission(String user) {
+  if (user in trusted_apps) {
+    echo "${user} is a trusted app"
+    return true
+  }
   // The login comes from the webhook payload and goes into a shell command
-  // and a URL.  This also turns away "name[bot]" accounts, which are never
-  // collaborators.
+  // and a URL.  This also turns away other "name[bot]" accounts, which are
+  // never collaborators.
   if (!(user ==~ /[A-Za-z0-9_-]+/)) {
     echo "Permission denied for '${user}': not a user login, no lookup done"
     return false

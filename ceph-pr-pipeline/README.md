@@ -154,7 +154,9 @@ validation or one-off manual windows builds.
 
 - PR author with write/admin on ceph/ceph (the same check as ceph.git's
   `author-ci-perms.yml` workflow, which labels/comments on such PRs): CI
-  runs automatically.
+  runs automatically.  So does a PR opened by the `ceph-jenkins-ci` GitHub
+  App (release PRs); apps can't be collaborators, so both sides list it by
+  login.
 - Otherwise: all applicable contexts wait as pending until a Ceph developer
   adds the `ci-approved` label (which also clears `needs-ci-approval`).  **Every push removes the label**, cancels running
   builds, and resets statuses — it must be re-added for the new code.
